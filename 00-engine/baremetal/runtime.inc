@@ -91,16 +91,24 @@ setup_cpu:
     cpuid
     bt edx,16
     jnc fail
-    bt ecx,26
+    bt edx,24
     jnc fail
-    bt ecx,28
+    bt edx,26
     jnc fail
+    mov r8d,ecx
     mov rax,cr0
     and al,0xf3
     or al,2
     mov cr0,rax
     mov rax,cr4
-    or eax,(1<<9)|(1<<10)|(1<<18)
+    or eax,(1<<9)|(1<<10)
+    mov cr4,rax
+    ; ymm state is enabled only when both XSAVE and AVX exist (absent on Westmere)
+    and r8d,(1<<26)|(1<<28)
+    cmp r8d,(1<<26)|(1<<28)
+    jne .done
+    mov rax,cr4
+    or eax,1<<18
     mov cr4,rax
     xor ecx,ecx
     xgetbv
@@ -108,6 +116,7 @@ setup_cpu:
     xsetbv
     vpxor xmm0,xmm0,xmm0
     vzeroupper
+.done:
     ret
 
 ; Index 0 = WB, 3 = UC, 4 = WC. Use a single BSP and clear global TLBs.
@@ -270,6 +279,7 @@ map_pages:
     jnz .next
 .done:
     ret
+%ifndef BOOT_BIOS
 build_tables:
     mov rax,[pt_base]
     mov [pt_next],rax
@@ -476,6 +486,7 @@ frame_alloc:
 .empty:
     xor eax,eax
     ret
+%endif
 
 ; Walk active CPU mappings without mutating page tables. RAX = resolved PA,
 ; RDX = raw hardware leaf. Missing mappings return RDX=0.

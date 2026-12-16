@@ -266,7 +266,9 @@ k_m2_got:   db ` got=`,0
 k_m2_exp:   db ` exp=`,0
 ; --- Hand-assembled NVIDIA Ampere SM86 (GA10x) SASS Smoke Kernel ---
 %include "../kernels/sm86/dense/sass_sm86.inc"
-%ifdef GPU_TARGET_AD10X
+%ifdef GPU_TARGET_GP10X
+%include "drivers/nvidia_gp10x/pci_ids.inc"
+%elifdef GPU_TARGET_AD10X
 %include "drivers/nvidia_ad10x/pci_ids.inc"
 %else
 %include "drivers/nvidia_ga10x/pci_ids.inc"

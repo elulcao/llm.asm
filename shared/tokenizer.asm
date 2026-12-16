@@ -22,6 +22,11 @@ global tok_build_chat_prompt_sys
 global tok_write_stdout
 %ifndef BARE_METAL
 global g_tok_pretok
+%define BPE_PRETOKENIZE
+%elifdef BARE_PRETOK
+%define BPE_PRETOKENIZE
+%endif
+%ifdef BPE_PRETOKENIZE
 extern pretok_next
 %endif
 
@@ -31,7 +36,7 @@ extern pretok_next
 ; Default: the whole text is one piece. With --pretok (g_tok_pretok != 0) the
 ; text is first cut into the pieces of the reference tokenizer's regex
 ; pre-tokenizer (pretok.asm) and each piece is encoded by itself, so merges do
-; not cross a piece. The bare-metal kernel has no pre-tokenizer.
+; not cross a piece. BIOS builds can opt in with BARE_PRETOK.
 ; All of the text or nothing: rax = TOK_TOO_LONG (-1) when its tokens do not
 ; fit in max_toks.
 ; ----------------------------------------------------------------------------
@@ -39,6 +44,8 @@ tok_encode_bpe:
 %ifndef BARE_METAL
     cmp     qword [rel g_tok_pretok], 0
     je      tok_bpe_piece
+%endif
+%ifdef BPE_PRETOKENIZE
     push    rbx
     push    rbp
     push    r12

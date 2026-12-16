@@ -101,6 +101,9 @@ gpu_probe:
     show64 k_gpu_bar1,[gpu_bar1]
     show64 k_gpu_bar3,[gpu_bar3]
     call nl
+%ifdef GPU_TARGET_GP10X
+    call driver_init_hw
+%else
 
     ; Core chip ID & VRAM geometry
     show32 k_pmc0,[r14+0x000000]        ; NV_PMC_BOOT_0
@@ -297,6 +300,7 @@ gpu_probe:
 .next_bit:
     inc r12d
     jmp .scan_bit
+%endif
 .done:
     pop r15
     pop r14
