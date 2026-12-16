@@ -7,6 +7,7 @@
 ; All colors are read live from `os_theme` in RAM (os/theme.inc)!
 ; ============================================================================
 
+%ifndef BIOS_FB_ONLY
 ; GA102 BAR0 & R610 GSP-RM live telemetry constants
 %define NV_THERM_TSENSOR    0x00020460
 %define NV_PGRAPH_STATUS    0x00400700
@@ -34,6 +35,7 @@
 %define HM_INFERRING        80
 %define HM_THINK_ON         84
 %define HM_IS_35B           88
+%endif
 
 ; ----------------------------------------------------------------------------
 ; fb_rect(edi=x, esi=y, edx=w, ecx=h, r8d=color) - screen-clamped filled rect
@@ -541,6 +543,7 @@ tui_fmt_fixed1:
     ret
 
 ; ----------------------------------------------------------------------------
+%ifndef BIOS_FB_ONLY
 ; tui_draw_seg_bar(edi=x, esi=y, edx=w, ecx=h, r8d=pct_0_100, r9d=fill_col)
 ; ----------------------------------------------------------------------------
 tui_draw_seg_bar:
@@ -1856,3 +1859,5 @@ tui_clear_chat:
 
 tui_hud_idle_tick:
     jmp wm_idle_tick
+
+%endif

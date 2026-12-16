@@ -580,6 +580,12 @@ check_model:
 %include "net/tcp.inc"
 %include "net/http_openai.inc"
 %include "drivers/nvidia_ga10x/r610_rpc.asm"
+%ifdef GPU_TARGET_GP10X
+%include "drivers/nvidia_ga10x/radix3.asm"
+%include "drivers/nvidia_ga10x/gmmu_v2.asm"
+%include "drivers/nvidia_ga10x/ga10x_probe.inc"
+%include "drivers/nvidia_gp10x/gp10x.inc"
+%else
 %include "drivers/nvidia_ga10x/radix3.asm"
 %include "drivers/nvidia_ga10x/vbios_fwsec.asm"
 %include "drivers/nvidia_ga10x/gmmu_v2.asm"
@@ -597,6 +603,7 @@ check_model:
 %else
 %include "drivers/nvidia_ga10x/ga10x_m3.inc"
 %endif
+%endif
 %include "tests/shared.inc"
 align 4096, db 0
 reloc_page:
@@ -607,9 +614,16 @@ data_page:
     dq PREFERRED_BASE+entry
 align 8,db 0
 manifest:
+%ifndef NO_GSP_BLOBS
 %include "build/manifest.inc"
+%endif
 %include "data.inc"
+%ifndef NO_GSP_BLOBS
 %include "build/ga102_blobs.inc"
+%endif
+%ifdef GPU_TARGET_GP10X
+%include "drivers/nvidia_gp10x/gp10x_data.inc"
+%endif
 align 512, db 0
 data_end:
 absolute data_end

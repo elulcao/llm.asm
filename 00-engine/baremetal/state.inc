@@ -432,3 +432,6 @@ ag_arg_find:        resb 4096
 reserve_align 4096
 ag_tmp_val:         resb 16384
 %endif
+%ifdef GPU_TARGET_GP10X
+%include "drivers/nvidia_gp10x/gp10x_state.inc"
+%endif

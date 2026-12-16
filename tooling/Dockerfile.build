@@ -1,0 +1,41 @@
+FROM debian:bookworm-slim
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && \
+  apt-get install -y \
+  	bash \
+    binutils \
+    ca-certificates \
+    clang \
+    curl \
+    dosfstools \
+    file \
+    gdisk \
+    git \
+    grub-common \
+    grub-efi-amd64-bin \
+    grub-pc-bin \
+    lld \
+    mtools \
+    nasm \
+    ovmf \
+    python3 \
+    python3-venv \
+    qemu-system-x86 \
+    qemu-user \
+    xorriso \
+    build-essential && \
+  rm -rf /var/lib/apt/lists/*
+
+# Optional CA bundle for TLS-intercepting proxies, supplied via --secret id=ca
+RUN --mount=type=secret,id=ca,required=false \
+  python3 -m venv /opt/venv && \
+  if [ -s /run/secrets/ca ]; then export PIP_CERT=/run/secrets/ca; fi && \
+  /opt/venv/bin/pip install \
+  numpy \
+  huggingface_hub
+
+ENV PATH="/opt/venv/bin:${PATH}"
+
+WORKDIR /workspace
