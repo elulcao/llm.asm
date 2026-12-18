@@ -91,6 +91,24 @@ setup_cpu:
     cpuid
     bt edx,16
     jnc fail
+%ifdef GPU_TARGET_POLARIS
+    ; The Polaris driver needs no AVX: Skylake Pentium/Celeron (no XSAVE/AVX)
+    ; get plain SSE (CR4.OSFXSR|OSXMMEXCPT) instead of failing.
+    mov r8d,ecx
+    mov rax,cr0
+    and al,0xf3
+    or al,2
+    mov cr0,rax
+    mov rax,cr4
+    or eax,(1<<9)|(1<<10)
+    mov cr4,rax
+    bt r8d,26
+    jnc .sse_only
+    bt r8d,28
+    jnc .sse_only
+    or eax,1<<18
+    mov cr4,rax
+%else
     bt edx,24
     jnc fail
     bt edx,26
@@ -110,6 +128,7 @@ setup_cpu:
     mov rax,cr4
     or eax,1<<18
     mov cr4,rax
+%endif
     xor ecx,ecx
     xgetbv
     or eax,7
@@ -117,6 +136,7 @@ setup_cpu:
     vpxor xmm0,xmm0,xmm0
     vzeroupper
 .done:
+.sse_only:
     ret
 
 ; Index 0 = WB, 3 = UC, 4 = WC. Use a single BSP and clear global TLBs.
@@ -400,6 +420,18 @@ build_tables:
     inc ebx
     jmp .xhci_ecam_lp
 .xhci_ecam_done:
+%ifdef GPU_TARGET_POLARIS
+    ; Polaris reaches the sysmem pool through the MC AGP aperture, which does
+    ; not snoop: keep it out of the CPU caches (WC) so both sides stay coherent.
+    mov rdi,[pol_sys_pa]
+    test rdi,rdi
+    jz .no_pol_pool
+    mov rsi,rdi
+    mov r8d,POL_SYSPOOL_PAGES
+    mov r9d,WC_BITS
+    call map_pages
+.no_pol_pool:
+%endif
     mov rdi,[fb]
     mov r8,[fb_size]
     add r8,rdi
@@ -428,8 +460,36 @@ build_tables:
     mov rsi,[q35_arena_pa]
     mov r8d,8192
     xor r9d,r9d
-%endif
+    call map_pages
+    ; A PLE shard loaded in pieces (q35_alloc_ple) is mapped back to back at
+    ; Q35_PLE_VA. Pieces are 2 MiB aligned, so this costs only PD entries.
+    push rbx
+    push r12
+    xor ebx,ebx
+    mov r12,Q35_PLE_VA
+.ple_map:
+    cmp ebx,[q35_ple_nseg]
+    jae .ple_mapped
+    mov eax,ebx
+    shl eax,4
+    lea rdx,[q35_ple_segs]
+    mov rsi,[rdx+rax]
+    mov r8,[rdx+rax+8]
+    mov rdi,r12
+    add r12,r8
+    add r8,4095
+    shr r8,12
+    xor r9d,r9d
+    call map_pages
+    inc ebx
+    jmp .ple_map
+.ple_mapped:
+    pop r12
+    pop rbx
+    ret
+%else
     jmp map_pages
+%endif
 
 ; Single-owner bump allocator across EfiConventionalMemory descriptors.
 init_allocator:
