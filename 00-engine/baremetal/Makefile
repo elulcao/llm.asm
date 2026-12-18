@@ -1,13 +1,43 @@
+# Off Linux (or with USE_DOCKER=1) every goal is forwarded to tooling/Dockerfile.build; otherwise Makefile runs natively.
+HOST_OS := $(shell uname -s)
+USE_DOCKER ?= $(if $(filter Linux,$(HOST_OS)),0,1)
+
+ifeq ($(and $(filter 1,$(USE_DOCKER)),$(if $(IN_DOCKER),,1)),1)
+
+DOCKER_IMAGE ?= llmasm-build
+DOCKER_CA ?= $(wildcard $(HOME)/.config/certs/ca-bundle.pem)
+DOCKER_RUN ?= docker run --platform=linux/amd64 --rm -v $(abspath ../..):/workspace -w /workspace/00-engine/baremetal $(if $(FIRMWARE),-v $(abspath $(FIRMWARE)):/firmware:ro) $(DOCKER_IMAGE)
+comma := ,
+
+.DEFAULT_GOAL := docker-forward
+.PHONY: docker-forward docker-image docker-image-force
+
+docker-image-force:
+	docker build --platform=linux/amd64 -f ../../tooling/Dockerfile.build -t $(DOCKER_IMAGE) $(if $(DOCKER_CA),--secret id=ca$(comma)src=$(DOCKER_CA)) ../../tooling
+
+docker-image:
+	@docker image inspect $(DOCKER_IMAGE) >/dev/null 2>&1 || $(MAKE) docker-image-force
+
+docker-forward: docker-image
+	$(DOCKER_RUN) make IN_DOCKER=1 $(if $(TARGET),TARGET=$(TARGET)) $(if $(FIRMWARE),FIRMWARE=/firmware) $(filter-out docker-image docker-image-force,$(MAKECMDGOALS))
+
+Makefile: ;
+
+# Any other goal is handled by docker-forward in the container.
+%: docker-forward ;
+
+else
+
 SHELL := /bin/bash
 export TMPDIR := $(CURDIR)/build
 
-TARGET ?= nvidia-ga10x
+TARGET ?= $(if $(filter bios-img driver-bios-usb build/bios/driver.img gp10x-acr-test gp10x-qwen-fetch gp10x-qwen-img gp10x-qwen-demo gp10x-qwen-recovery,$(MAKECMDGOALS)),nvidia-gp10x,nvidia-ga10x)
 include ../targets/$(TARGET).mk
 
 # Ada (AD10x) shares the Ampere driver sources; only its PCI table lives in drivers/nvidia_ad10x.
 GPU_DRIVER_SRC ?= $(GPU_DRIVER)
 GSP_CHIP ?= GA102
-TARGET_DEFINES := $(filter -DGPU_TARGET_%,$(BAREMETAL_DEFINES))
+TARGET_DEFINES := $(filter -DGPU_TARGET_% -DNO_GSP_BLOBS,$(BAREMETAL_DEFINES))
 DRV_DIR := drivers/$(GPU_DRIVER_SRC)
 # SASS kernel pack directory; Ada (sm89) runs the binary-compatible sm86 pack.
 KERNEL_DIR := $(or $(GPU_KERNEL_DIR),$(GPU_ISA))
@@ -21,7 +51,7 @@ USB_OUT ?= build/llm-asm-$(TARGET)-usb.img
 NVIDIA ?= build/open-gpu-kernel-modules-610.43.02
 NVPROBE := build/nvprobe
 
-.PHONY: all qwen35-efi iso usb-img media boot verify test-net clean fuzz fuzz-replay nvprobe nvprobe-audit bmnet bmnet-test netprobe netprobe-test bmload test-bmload bmload-test bmb-media bmb-blobs-test bmb bmb-audit bmb-audit-all bmb-sim-m1 bmb-sim-m2 ehsim ehsim-test m3blob m3sim m3hw m3hw-audit m5blob m5sim m5sim-test m5hw m5hw-audit
+.PHONY: driver-img driver-usb bios-img driver-bios-usb nvprobe-bios-usb all qwen35-efi iso usb-img media boot verify test-net clean fuzz fuzz-replay nvprobe nvprobe-audit bmnet bmnet-test netprobe netprobe-test bmload test-bmload bmload-test bmb-media bmb-blobs-test bmb bmb-audit bmb-audit-all bmb-sim-m1 bmb-sim-m2 ehsim ehsim-test m3blob m3sim m3hw m3hw-audit m5blob m5sim m5sim-test m5hw m5hw-audit
 
 NET_DEPS := $(wildcard hal/*.inc drivers/net_*/*.inc drivers/usb_xhci/*.inc net/*.inc)
 
@@ -70,6 +100,10 @@ build/.gsp-chip-$(GSP_CHIP): | build
 build/ga102_blobs.inc: tests/extract_ga102_blobs.py build/.gsp-chip-$(GSP_CHIP) | build
 	python3 $< "$(NVIDIA)" $@ $(GSP_CHIP)
 
+build/gp10x_blobs.inc: tests/gen_gp10x_blobs.py $(FIRMWARE) | build
+	python3 $< "$(FIRMWARE)" $@
+
+GSP_INCS := $(if $(findstring -DNO_GSP_BLOBS,$(BAREMETAL_DEFINES)),build/gp10x_blobs.inc,$(if $(FIRMWARE),build/manifest.inc build/ga102_blobs.inc))
 OS_DEPS := $(wildcard os/*.inc)
 
 .PHONY: build/nasm.flags.force
@@ -78,10 +112,11 @@ build/nasm.flags: build/nasm.flags.force | build
 	@cmp -s $@ $@.tmp 2>/dev/null && rm -f $@.tmp || mv -f $@.tmp $@
 
 # The flat EFI loader uses intentional absolute relocations, including in its PE fixups.
-EFI_RELOC_FLAGS := -w-reloc-abs-dword -w-reloc-abs-qword
+# Older nasm lacks these warning names and does not emit the warnings either.
+EFI_RELOC_FLAGS := $(shell nasm -w-reloc-abs-dword -w-reloc-abs-qword -f bin -o /dev/null /dev/stdin </dev/null 2>/dev/null && echo -w-reloc-abs-dword -w-reloc-abs-qword)
 
 ifneq ($(GPU_DRIVER),amd_polaris10)
-build/BOOTX64.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* drivers/$(GPU_DRIVER)/* tests/*.inc) $(NET_DEPS) build/manifest.inc build/ga102_blobs.inc build/nasm.flags
+build/BOOTX64.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* drivers/$(GPU_DRIVER)/* tests/*.inc) $(NET_DEPS) $(GSP_INCS) build/nasm.flags
 	nasm -Wall -Werror $(EFI_RELOC_FLAGS) $(TARGET_DEFINES) $(NASMFLAGS) -f bin $< -o $@
 endif
 
@@ -91,7 +126,7 @@ qwen35/build/qwen35_bm.bin: qwen35/Makefile qwen35/bm_qwen35_main.asm qwen35/bm_
 		$(wildcard ../kernels/$(KERNEL_DIR)/qwen35-moe/*.asm ../kernels/$(KERNEL_DIR)/qwen35-moe/*.inc)
 	$(MAKE) -C qwen35 GPU_ISA=$(KERNEL_DIR) TARGET_DEFINES="$(TARGET_DEFINES)"
 
-build/BOOTX64_QWEN35.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* drivers/$(GPU_DRIVER)/* tests/*.inc) $(NET_DEPS) $(OS_DEPS) qwen35/build/qwen35_bm.bin build/manifest.inc build/ga102_blobs.inc build/nasm.flags
+build/BOOTX64_QWEN35.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* drivers/$(GPU_DRIVER)/* tests/*.inc) $(NET_DEPS) $(OS_DEPS) qwen35/build/qwen35_bm.bin $(GSP_INCS) build/nasm.flags
 	nasm -Wall -Werror $(EFI_RELOC_FLAGS) $(BAREMETAL_DEFINES) $(NASMFLAGS) -f bin $< -o $@
 
 qwen35-efi: build/BOOTX64_QWEN35.EFI
@@ -140,6 +175,83 @@ $(NVPROBE)/nvprobe.img: $(NVPROBE)/optical/esp.img
 	truncate -s 6M $@
 	sgdisk -o -n 1:2048:+4M -t 1:ef00 -c 1:NVPROBE $@ >/dev/null
 	dd if=$< of=$@ bs=1M seek=1 conv=notrunc status=none
+
+# Driver bring-up image: build/BOOTX64.EFI of the selected TARGET on a GPT ESP, no model payload.
+DRIVER_IMG := build/driver/driver-$(TARGET).img
+driver-img: $(DRIVER_IMG)
+
+$(DRIVER_IMG): build/BOOTX64.EFI
+	mkdir -p $(@D)
+	rm -f $@ $@.esp
+	truncate -s 16M $@.esp
+	mkfs.fat -F 16 -n LLMASM $@.esp >/dev/null
+	mmd -i $@.esp ::/EFI ::/EFI/BOOT
+	mcopy -i $@.esp $< ::/EFI/BOOT/
+	truncate -s 18M $@
+	sgdisk -o -n 1:2048:+16M -t 1:ef00 -c 1:LLMASM $@ >/dev/null
+	dd if=$@.esp of=$@ bs=1M seek=1 conv=notrunc status=none
+	rm -f $@.esp
+
+# Legacy BIOS boot: raw MBR image (stage 1, stage 2, flat long-mode payload); no GPT or sgdisk. Westmere class hosts.
+BIOS_RELOC_FLAGS := $(shell nasm -Werror -w-reloc-abs-word -w-reloc-abs-dword -w-reloc-abs-qword -w-reloc-rel-dword -f bin -o /dev/null /dev/stdin </dev/null 2>/dev/null && echo -w-reloc-abs-word -w-reloc-abs-dword -w-reloc-abs-qword -w-reloc-rel-dword)
+BIOS_DEPS := $(wildcard bios/*.inc)
+BIOS_NASM := nasm -Wall -Werror $(BIOS_RELOC_FLAGS) -DBOOT_BIOS -I. -f bin
+
+bios-img: build/bios/driver.img build/bios/nvprobe.img
+
+.PHONY: bios-dashboard-test
+bios-dashboard-test: | build
+	nasm -Werror -f elf64 tests/bios_dashboard.asm -o build/bios_dashboard.o
+	ld -o build/bios_dashboard build/bios_dashboard.o
+	build/bios_dashboard
+
+.PHONY: gp10x-acr-test
+gp10x-acr-test: build/gp10x_blobs.inc
+	nasm -Wall -Werror -I. -f elf64 tests/gp10x_acr_test.asm -o build/gp10x_acr_test.o
+	ld -o build/gp10x_acr_test build/gp10x_acr_test.o
+	python3 tests/test_gp10x_acr.py "$(FIRMWARE)" build/gp10x_acr_test
+
+build/bios/stage2.bin: bios/stage2.asm $(BIOS_DEPS)
+	mkdir -p $(@D)
+	$(BIOS_NASM) $< -o $@
+
+.PHONY: gp10x-qwen-fetch gp10x-qwen-img gp10x-qwen-demo gp10x-qwen-recovery
+QWEN_MODEL := ../../models/qwen3-0.6b-q8_0.asmbin
+gp10x-qwen-fetch: | build
+	@set -e; if ! test -f "$(QWEN_MODEL)"; then \
+		if ! python3 -c 'import numpy' 2>/dev/null; then \
+			venv="$(abspath ../../scratch/venv)"; \
+			test -x "$$venv/bin/python3" || python3 -m venv "$$venv"; \
+			"$$venv/bin/python3" -c 'import numpy' 2>/dev/null || "$$venv/bin/python3" -m pip install --only-binary=:all: numpy; \
+			export PATH="$$venv/bin:$$PATH"; \
+		fi; \
+		KEEP_BF16=1 bash ../../scripts/ci_fetch_model.sh 0.6b q8_0; \
+	fi
+	$(MAKE) gp10x-qwen-img MODEL="$(QWEN_MODEL)"
+
+gp10x-qwen-img gp10x-qwen-recovery: MODEL = $(QWEN_MODEL)
+gp10x-qwen-img gp10x-qwen-demo gp10x-qwen-recovery: build/gp10x_blobs.inc build/sm61_decoder.bin
+	mkdir -p build/qwen
+	python3 ../kernels/sm61/q8.py build/qwen/projections.inc
+	python3 bios/qwen_build.py $(if $(filter gp10x-qwen-demo,$@),--demo,--model "$(MODEL)") $(if $(filter gp10x-qwen-recovery,$@),--recovery)
+
+build/sm61_decoder.bin: ../kernels/sm61/transformer.py | build
+	python3 $< $@
+
+build/bios/driver.bin: bios/payload.asm build/sm61_decoder.bin ../kernels/sm61/sass_sm61.inc $(BIOS_DEPS) serial.inc $(wildcard *.inc hal/*.inc drivers/$(GPU_DRIVER)/*) $(GSP_INCS)
+	mkdir -p $(@D)
+	$(BIOS_NASM) $(TARGET_DEFINES) $< -o $@
+
+build/bios/nvprobe.bin: tests/nvprobe_bios.asm $(BIOS_DEPS) serial.inc
+	mkdir -p $(@D)
+	$(BIOS_NASM) $< -o $@
+
+build/bios/%.img: build/bios/%.bin build/bios/stage2.bin bios/stage1.asm $(BIOS_DEPS)
+	cat build/bios/stage2.bin $< > $@.body
+	total=$$(( ($$(wc -c < $@.body) + 512 + 1048575) / 1048576 * 1048576 )); \
+	$(BIOS_NASM) -DBIOS_IMG_SECTORS=$$((total / 512)) bios/stage1.asm -o $@.mbr && \
+	cat $@.mbr $@.body > $@ && truncate -s $$total $@
+	rm -f $@.body $@.mbr
 
 
 # Bare-metal network images (firmware UEFI SNP by default; IPXE_EFI is strictly opt-in for AQC113/I225-V).
@@ -705,3 +817,25 @@ m5hw-audit: m5blob $(M5SIM_SYNTH)
 	$(MAKE) $(M5HW_AUDIT_EFI) $(call M5HW_BMB_ARGS,$(M5HW_AUDIT_TAG))
 	python3 tests/bmb_audit.py 9 $(M5HW_AUDIT_EFI) --engine $(M5HW_AUDIT_LOAD) --serve-s $(M5HW_SERVE_S) \
 		--blob $(M5B)/m5_blob.bin $(M5B)/m5_blob.elf bm_qwen35_entry
+
+endif
+
+# Writing a USB disk runs on the host (the container has no block devices). Usage: make nvprobe-usb [DRIVE=disk3|sdb]
+.PHONY: nvprobe-usb
+nvprobe-usb:
+	$(MAKE) nvprobe
+	../../buildusb-writeusb.sh --image build/nvprobe/nvprobe.img $(DRIVE)
+
+# Usage: make driver-usb TARGET=nvidia-gp10x FIRMWARE=<linux-firmware dir> [DRIVE=disk3|sdb]
+driver-usb:
+	$(MAKE) driver-img
+	../../buildusb-writeusb.sh --image build/driver/driver-$(or $(TARGET),nvidia-ga10x).img $(DRIVE)
+
+# Usage: make driver-bios-usb FIRMWARE=<linux-firmware dir> [DRIVE=disk3|sdb]
+driver-bios-usb:
+	$(MAKE) build/bios/driver.img TARGET=$(or $(TARGET),nvidia-gp10x)
+	../../buildusb-writeusb.sh --image build/bios/driver.img $(DRIVE)
+
+nvprobe-bios-usb:
+	$(MAKE) build/bios/nvprobe.img
+	../../buildusb-writeusb.sh --image build/bios/nvprobe.img $(DRIVE)

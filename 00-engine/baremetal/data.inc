@@ -282,7 +282,9 @@ k_m2_got:   db ` got=`,0
 k_m2_exp:   db ` exp=`,0
 ; --- Hand-assembled NVIDIA Ampere SM86 (GA10x) SASS Smoke Kernel ---
 %include "../kernels/sm86/dense/sass_sm86.inc"
-%ifdef GPU_TARGET_POLARIS
+%ifdef GPU_TARGET_GP10X
+%include "drivers/nvidia_gp10x/pci_ids.inc"
+%elifdef GPU_TARGET_POLARIS
 %include "drivers/amd_polaris10/pci_ids.inc"
 %include "drivers/amd_polaris10/polaris_data.inc"
 %elifdef GPU_TARGET_AD10X

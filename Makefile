@@ -658,3 +658,23 @@ $(BUILD)/nettest.elf $(BUILD)/nettest-serial.elf:
 
 clean:
 	rm -rf $(BUILD)
+
+# Bare-metal GPU boot images live in 00-engine/baremetal (its Makefile runs the build in Docker off Linux).
+# Variables such as TARGET, GGUF, PLE_GGUF, ISO_OUT and USB_OUT pass through on the command line.
+.PHONY: nvprobe baremetal-iso baremetal-usb
+nvprobe:
+	$(MAKE) -C 00-engine/baremetal nvprobe
+
+baremetal-iso:
+	$(MAKE) -C 00-engine/baremetal iso
+
+baremetal-usb:
+	$(MAKE) -C 00-engine/baremetal usb-img
+
+.PHONY: nvprobe-usb
+nvprobe-usb:
+	$(MAKE) -C 00-engine/baremetal nvprobe-usb DRIVE=$(DRIVE)
+
+.PHONY: driver-img driver-usb bios-img driver-bios-usb nvprobe-bios-usb
+driver-img driver-usb bios-img driver-bios-usb nvprobe-bios-usb:
+	$(MAKE) -C 00-engine/baremetal $@ $(if $(filter command line environment,$(origin TARGET)),TARGET=$(TARGET)) $(if $(FIRMWARE),FIRMWARE=$(FIRMWARE)) $(if $(DRIVE),DRIVE=$(DRIVE))

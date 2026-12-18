@@ -11,10 +11,11 @@
 #           and USB drives over 64 GB are refused.
 #
 # Options:
-#   --target ad10x|ga10x   GPU family: ad10x = RTX 40xx (default), ga10x = RTX 30xx
+#   --target ad10x|ga10x|gp10x   GPU family: ad10x = RTX 40xx (default), ga10x = RTX 30xx, gp10x = GTX 10xx (scaffold)
 #   --build-only           build the image, don't write it
 #   --yes                  don't ask for confirmation before writing
 #   --list                 list the model names and the USB disks, then exit
+#   --image FILE [DRIVE]   write a prebuilt image (macOS or Linux), no model or build
 #
 # Examples:
 #   ./buildusb-writeusb.sh 9b              # Qwen3.5-9B Q8_0 to the only USB disk
@@ -32,6 +33,117 @@ OUT_DIR="$REPO/scratch/usb"
 
 die()  { echo "error: $*" >&2; exit 1; }
 info() { echo "==> $*"; }
+
+MAX_BYTES=$((64 * 1024 * 1024 * 1024))
+OS=$(uname -s)
+
+candidates() {
+    case "$OS" in
+        Darwin)
+            local d info size
+            for d in $(diskutil list external physical | awk '/^\/dev\/disk/ {sub("/dev/","",$1); print $1}'); do
+                info=$(diskutil info "$d")
+                size=$(awk -F'[(]| Bytes' '/Disk Size:/ {print $2; exit}' <<<"$info")
+                grep -q 'Removable Media:.*\(Removable\|Yes\)\|Protocol:.*USB' <<<"$info" || continue
+                (( size > 0 && size <= MAX_BYTES )) && echo "$d"
+            done ;;
+        Linux)
+            lsblk -bdn -o NAME,TYPE,SIZE,TRAN | awk -v max="$MAX_BYTES" '$2=="disk" && $4=="usb" && $3+0>0 && $3+0<=max {print $1}' ;;
+        *) die "unsupported OS: $OS" ;;
+    esac
+}
+
+system_disks() {   # Linux: whole disks behind /, /boot, /boot/efi, /home and active swap
+    local mp src d disks=""
+    local -a sources=()
+    for mp in / /boot /boot/efi /home; do
+        [[ -e $mp ]] || continue
+        src=$(findmnt -rn -o SOURCE --target "$mp") || die "failed to resolve mount source for $mp"
+        src=${src%%\[*}
+        [[ $src == /dev/* ]] && sources+=("$src")
+    done
+    if [[ -r /proc/swaps ]]; then
+        while read -r src; do [[ $src == /dev/* ]] && sources+=("$src"); done < <(awk 'NR>1{print $1}' /proc/swaps)
+    fi
+    for src in "${sources[@]}"; do
+        d=$(lsblk -rn -s -o KNAME,TYPE "$src") || die "failed to inspect ancestor disks for $src"
+        disks+=$(awk '$2=="disk"{print $1}' <<<"$d")$'\n'
+    done
+    printf '%s' "$disks" | awk 'NF' | sort -u
+}
+
+check_drive() {
+    local c ok=0
+    while IFS= read -r c; do [[ $c == "$1" ]] && ok=1; done < <(candidates)
+    (( ok )) || die "$1 is not a USB disk of at most 64 GiB; refusing"
+    if [[ $OS == Linux ]]; then
+        [[ -b /dev/$1 ]] || die "/dev/$1 is not a block device"
+        readlink -f "/sys/block/$1" | grep -q '/usb[0-9]*/' || die "/dev/$1 is not on a USB bus in sysfs; refusing"
+        ! grep -qx "$1" <<<"$(system_disks)" || die "/dev/$1 holds the running system; refusing"
+    fi
+}
+
+usb_disks() { candidates; }
+
+write_image() {   # IMAGE DRIVE YES
+    local IMAGE=$1 DRIVE=$2 YES=$3 IMG_SIZE RAW BLK DEV_SIZE CAND c p ans chk
+    [[ -f $IMAGE ]] || die "image not found: ${IMAGE:-<none>}"
+    IMG_SIZE=$(wc -c <"$IMAGE" | tr -d ' ')
+
+    if [[ -z $DRIVE ]]; then
+        CAND=(); while IFS= read -r c; do [[ -n $c ]] && CAND+=("$c"); done < <(candidates)
+        (( ${#CAND[@]} == 1 )) || die "need exactly one USB disk, found ${#CAND[@]} (${CAND[*]:-none}); pass DRIVE=<disk>"
+        DRIVE=${CAND[0]}
+    fi
+    check_drive "$DRIVE"
+
+    case "$OS" in
+        Darwin)
+            RAW=/dev/r$DRIVE; BLK=/dev/$DRIVE
+            DEV_SIZE=$(diskutil info "$DRIVE" | awk -F'[(]| Bytes' '/Disk Size:/ {print $2; exit}')
+            diskutil info "$DRIVE" | grep -E 'Device / Media Name|Disk Size' ;;
+        Linux)
+            RAW=/dev/$DRIVE; BLK=/dev/$DRIVE
+            DEV_SIZE=$(lsblk -bdn -o SIZE "$BLK")
+            lsblk -o NAME,SIZE,FSTYPE,LABEL,MOUNTPOINTS "$BLK" ;;
+    esac
+    (( IMG_SIZE <= DEV_SIZE )) || die "image ($((IMG_SIZE >> 20)) MiB) is larger than $BLK ($((DEV_SIZE >> 20)) MiB)"
+
+    info "Image: $IMAGE ($((IMG_SIZE >> 20)) MiB) -> $BLK"
+    if (( ! YES )); then
+        read -r -p "All data on $DRIVE is erased. Type the drive name to continue: " ans
+        [[ $ans == "$DRIVE" ]] || die "aborted"
+    fi
+
+    case "$OS" in
+        Darwin)
+            diskutil unmountDisk "$BLK"
+            sudo dd if="$IMAGE" of="$RAW" bs=1m
+            sync
+            info "Verifying all $IMG_SIZE bytes before ejecting $DRIVE"
+            sudo head -c "$IMG_SIZE" "$BLK" | cmp "$IMAGE" - || die "read-back of $BLK differs from the image"
+            diskutil eject "$BLK" ;;
+        Linux)
+            for p in $(lsblk -rn -o KNAME,MOUNTPOINTS "$BLK" | awk 'NF>1{print $1}' | sort -u); do
+                sudo umount --all-targets "/dev/$p" || die "failed to unmount /dev/$p"
+            done
+            [[ -z $(lsblk -rn -o MOUNTPOINTS "$BLK" | awk 'NF') ]] || die "$BLK still has mounted filesystems; refusing to write"
+            sudo dd if="$IMAGE" of="$RAW" bs=4M oflag=direct conv=fsync status=progress
+            sync
+            info "Verifying the boot area"
+            chk=$(( IMG_SIZE < 109056000 ? IMG_SIZE : 109056000 ))
+            cmp -n "$chk" "$IMAGE" <(sudo dd if="$RAW" bs=4M iflag=direct count=$(( (chk + 4194303) / 4194304 )) status=none) || die "read-back of $BLK differs from the image" ;;
+    esac
+    info "Done: $DRIVE written. Safe to remove."
+}
+
+# Image-only mode: write a prebuilt image (bash 3.2 safe, runs before the bash 4 sections).
+if [[ ${1:-} == --image ]]; then
+    img=${2:-}; drv=""; yes=0; shift 2 || die "--image needs a file"
+    for a in "$@"; do case "$a" in --yes|-y) yes=1 ;; -*) die "unknown option $a" ;; *) drv=${a#/dev/} ;; esac; done
+    write_image "$img" "$drv" "$yes"
+    exit 0
+fi
 
 # ---------------------------------------------------------------------------
 # Models: short name -> "description|gguf glob|ple glob(s) (optional, :-separated)"
@@ -84,47 +196,8 @@ resolve_model() {   # sets GGUF, PLE, MODEL_DESC, MODEL_TAG
 }
 
 # ---------------------------------------------------------------------------
-# Drives: only whole USB disks <= 64 GiB, never the disk holding the running system
+# Drive description
 # ---------------------------------------------------------------------------
-MAX_USB_BYTES=$((64 * 1024 * 1024 * 1024))
-
-usb_disks() {   # NAME of every whole USB disk <= 64 GiB
-    lsblk -bdn -o NAME,TYPE,SIZE,TRAN | awk -v max="$MAX_USB_BYTES" '$2=="disk" && $4=="usb" && $3+0>0 && $3+0<=max {print $1}'
-}
-
-system_disks() {   # whole disks behind /, /boot, /boot/efi, /home and active swap
-    local mp src d disks=""
-    local -a sources=()
-    for mp in / /boot /boot/efi /home; do
-        [[ -e $mp ]] || continue
-        src=$(findmnt -rn -o SOURCE --target "$mp") || die "failed to resolve mount source for $mp"
-        src=${src%%\[*}
-        [[ $src == /dev/* ]] && sources+=("$src")
-    done
-    if [[ -r /proc/swaps ]]; then
-        while read -r src; do
-            [[ $src == /dev/* ]] && sources+=("$src")
-        done < <(awk 'NR>1{print $1}' /proc/swaps)
-    fi
-    for src in "${sources[@]}"; do
-        d=$(lsblk -rn -s -o KNAME,TYPE "$src") || die "failed to inspect ancestor disks for $src"
-        disks+=$(awk '$2=="disk"{print $1}' <<<"$d")$'\n'
-    done
-    printf '%s' "$disks" | awk 'NF' | sort -u
-}
-
-check_drive() {   # $1 = sdX -> dies unless it's a safe USB target (<= 64 GiB)
-    local d="$1" sz sys_disks
-    [[ -b /dev/$d ]] || die "/dev/$d is not a block device"
-    [[ $(lsblk -dn -o TYPE "/dev/$d") == disk ]] || die "/dev/$d is not a whole disk (give sdX, not a partition)"
-    [[ $(lsblk -dn -o TRAN "/dev/$d") == usb ]] || die "/dev/$d is not a USB disk (transport: $(lsblk -dn -o TRAN "/dev/$d" || echo unknown)); refusing"
-    readlink -f "/sys/block/$d" | grep -q '/usb[0-9]*/' || die "/dev/$d is not on a USB bus in sysfs; refusing"
-    sz=$(lsblk -bdn -o SIZE "/dev/$d") || die "could not determine size of /dev/$d; refusing"
-    [[ $sz =~ ^[0-9]+$ ]] || die "unexpected size '$sz' for /dev/$d; refusing"
-    (( sz > 0 && sz <= MAX_USB_BYTES )) || die "/dev/$d is $(gb "$sz") (over 64 GB limit); refusing"
-    sys_disks=$(system_disks) || die "could not determine system disks; refusing"
-    if grep -qx "$d" <<<"$sys_disks"; then die "/dev/$d holds the running system; refusing"; fi
-}
 
 describe_drive() {
     lsblk -dn -o SIZE,VENDOR,MODEL,SERIAL "/dev/$1" | sed 's/  */ /g;s/^ //'
@@ -217,7 +290,7 @@ usage() {
     list_all
     echo
     echo "${B}OPTIONS${N}"
-    echo "  --target ad10x|ga10x   GPU: ${C}ad10x${N} = RTX 40xx (default), ${C}ga10x${N} = RTX 30xx"
+    echo "  --target ad10x|ga10x|gp10x   GPU: ${C}ad10x${N} = RTX 40xx (default), ${C}ga10x${N} = RTX 30xx, ${C}gp10x${N} = GTX 10xx (scaffold)"
     echo "  --build-only           build the image in scratch/usb/, don't write it"
     echo "  --yes                  skip the \"type the drive name\" confirmation"
     echo "  --list                 show only the models and drives"
@@ -238,7 +311,8 @@ while (( $# )); do
         --target) shift; case "${1:-}" in
                       ad10x|nvidia-ad10x|4090|40*) TARGET=nvidia-ad10x ;;
                       ga10x|nvidia-ga10x|3090|30*) TARGET=nvidia-ga10x ;;
-                      *) die "--target must be ad10x or ga10x" ;;
+                      gp10x|nvidia-gp10x|1060|10*) TARGET=nvidia-gp10x ;;
+                      *) die "--target must be ad10x, ga10x or gp10x" ;;
                   esac ;;
         --build-only) BUILD_ONLY=1 ;;
         --yes|-y) YES=1 ;;
@@ -279,7 +353,7 @@ fi
 # ---------------------------------------------------------------------------
 # Build
 # ---------------------------------------------------------------------------
-[[ -f $FIRMWARE ]] || die "GSP firmware not found: $FIRMWARE (set FIRMWARE=...)"
+[[ $TARGET == nvidia-gp10x || -f $FIRMWARE ]] || die "GSP firmware not found: $FIRMWARE (set FIRMWARE=...)"
 [[ -f $TEST_MODEL ]] || die "build test model not found: $TEST_MODEL (set TEST_MODEL=...)"
 for n in "$REPO/.tools/nasm/bin" "$REPO/scratch/nasm/bin"; do [[ -x $n/nasm ]] && { export PATH="$n:$PATH"; break; }; done
 nasm -v 2>/dev/null | grep -qE 'version (2\.(1[6-9]|[2-9][0-9])|[3-9]\.)' || die "NASM 2.16+ needed"
@@ -308,7 +382,8 @@ for _i in "${!GGUFS[@]}"; do
 done
 info "Target: $TARGET"
 
-mk=(make -s -C "$BM" TARGET="$TARGET" FIRMWARE="$FIRMWARE" GSP_FIRMWARE="$FIRMWARE" MODEL="$TEST_MODEL")
+mk=(make -s -C "$BM" TARGET="$TARGET" MODEL="$TEST_MODEL")
+[[ $TARGET == nvidia-gp10x ]] || mk+=(FIRMWARE="$FIRMWARE" GSP_FIRMWARE="$FIRMWARE")
 info "Building the EFI loader and engine"
 "${mk[@]}" qwen35-efi
 info "Packing $IMG"
@@ -327,38 +402,4 @@ fi
 # Write
 # ---------------------------------------------------------------------------
 check_drive "$DRIVE"   # again: the stick could have been swapped during the build
-img_sz=$(stat -c%s "$IMG")
-dev_sz=$(lsblk -bdn -o SIZE "/dev/$DRIVE")
-(( img_sz <= dev_sz )) || die "image ($((img_sz>>20)) MiB) is larger than /dev/$DRIVE ($((dev_sz>>20)) MiB)"
-
-echo
-echo "About to ERASE /dev/$DRIVE: $(describe_drive "$DRIVE")"
-lsblk -n -o NAME,SIZE,FSTYPE,LABEL,MOUNTPOINTS "/dev/$DRIVE" | sed 's/^/    /'
-echo "and write $(basename "$IMG") ($((img_sz>>20)) MiB)."
-if (( ! YES )); then
-    read -r -p "Type the drive name ($DRIVE) to continue: " ans
-    [[ $ans == "$DRIVE" || $ans == "/dev/$DRIVE" ]] || die "not confirmed; nothing written"
-fi
-
-# Unmount all mountpoints for every partition on the stick (including multi-mounts).
-while read -r part; do
-    [[ -n $part ]] || continue
-    info "Unmounting /dev/$part"
-    sudo umount --all-targets "/dev/$part" || die "failed to unmount /dev/$part"
-done < <(lsblk -rn -o KNAME,MOUNTPOINTS "/dev/$DRIVE" | awk 'NF>1{print $1}' | sort -u)
-if [[ -n $(lsblk -rn -o MOUNTPOINTS "/dev/$DRIVE" | awk 'NF') ]]; then
-    die "/dev/$DRIVE still has mounted filesystems; refusing to write"
-fi
-
-info "Writing to /dev/$DRIVE"
-sudo dd if="$IMG" of="/dev/$DRIVE" bs=4M oflag=direct conv=fsync status=progress
-sync
-
-# Read back the boot partition and the model superblock (first 104 MiB + 4 KiB).
-info "Verifying the boot area"
-chk=$(( 104*1024*1024 + 4096 ))
-if cmp -n "$chk" "$IMG" <(sudo dd if="/dev/$DRIVE" bs=4M iflag=direct count=$(( (chk + 4194303) / 4194304 )) status=none); then
-    info "Done: /dev/$DRIVE holds $MODEL_DESC for $TARGET. Safe to remove."
-else
-    die "read-back of /dev/$DRIVE differs from the image"
-fi
+write_image "$IMG" "$DRIVE" "$YES"
