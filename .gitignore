@@ -18,3 +18,5 @@ checkpoints/
 .venv/
 __pycache__/
 *.log
+
+/gp10x-mmiotrace/trace.txt

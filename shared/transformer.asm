@@ -41,10 +41,13 @@ default rel
 %define AVX1 0
 %endif
 
-; Batched prefill needs the Q8_0 INT8 kernels of matmul.asm (FAST_Q8=1, not SSE2=1)
-; and Qwen3 layers (QWEN35: descriptor-table layers, recurrent DeltaNet: per token)
+; The BIOS pair path uses a dedicated packed projection callback.
 %ifdef QWEN35
 %define PREFILL_BATCHED 0
+%elifdef BIOS_Q4_PAIR
+%define PREFILL_BATCHED 1
+%undef PREFILL_BATCH_MAX
+%define PREFILL_BATCH_MAX 2
 %elif FAST_Q8 && SSE2 == 0
 %define PREFILL_BATCHED 1
 %else
@@ -104,7 +107,7 @@ extern tp_matmul_q8_0
 extern tp_deltanet
 %endif
 %endif
-%if PREFILL_BATCHED
+%if PREFILL_BATCHED && !SSE2
 extern quantize_x_q8_0_to_xs
 extern q8b_xq
 extern q8b_xs
@@ -191,6 +194,24 @@ global gqa_attn_range
 %endif
     call    dequant_row_q8_0
 %%emb_done:
+%endmacro
+
+%macro COPY_KV_32 0
+%if SSE2
+    movups  xmm0, [rsi + r9]
+    movups  xmm2, [rsi + r9 + 16]
+    movups  xmm1, [r8 + r9]
+    movups  xmm3, [r8 + r9 + 16]
+    movups  [rdi + r9], xmm0
+    movups  [rdi + r9 + 16], xmm2
+    movups  [rdx + r9], xmm1
+    movups  [rdx + r9 + 16], xmm3
+%else
+    vmovups ymm0, [rsi + r9]
+    vmovups ymm1, [r8 + r9]
+    vmovups [rdi + r9], ymm0
+    vmovups [rdx + r9], ymm1
+%endif
 %endmacro
 
 ; Select the weight type of the next layer matmul before waking workers.
@@ -2207,21 +2228,7 @@ transformer_forward:
 .kv_copy_lp:
     cmp     r9, r14
     jae     .kv_head_next
-%if SSE2
-    movups  xmm0, [rsi + r9]
-    movups  xmm2, [rsi + r9 + 16]
-    movups  xmm1, [r8 + r9]
-    movups  xmm3, [r8 + r9 + 16]
-    movups  [rdi + r9], xmm0
-    movups  [rdi + r9 + 16], xmm2
-    movups  [rdx + r9], xmm1
-    movups  [rdx + r9 + 16], xmm3
-%else
-    vmovups ymm0, [rsi + r9]
-    vmovups ymm1, [r8 + r9]
-    vmovups [rdi + r9], ymm0
-    vmovups [rdx + r9], ymm1
-%endif
+    COPY_KV_32
     add     r9, 32
     jmp     .kv_copy_lp
 .kv_head_next:
@@ -2580,7 +2587,7 @@ transformer_prefill:
     mov     r13, rsi                    ; remaining
     mov     r14, rdx                    ; pos
     lea     rbx, [rel g_ctx]
-%if PREFILL_BATCHED
+%if PREFILL_BATCHED && !SSE2
     mov     r15d, [rel g_prefill_batch]
     test    r15, r15
     jz      .bsz_max                    ; 0 = default
@@ -2654,6 +2661,9 @@ transformer_prefill:
 ; thread-pool matmul over all rows for all bb_n tokens:
 ;   out + b*out_stride = W[M x K] @ src_b
 ; ----------------------------------------------------------------------------
+%ifdef BIOS_Q4_PAIR
+%define bb_matmul q8_pair_matmul
+%else
 bb_matmul:
     push    rbx
     push    rbp
@@ -2713,6 +2723,7 @@ bb_matmul:
     pop     rbp
     pop     rbx
     ret
+%endif
 
 ; ----------------------------------------------------------------------------
 ; void transformer_forward_batch(const uint32 *tokens, uint64 pos0, uint64 B,
@@ -2959,10 +2970,7 @@ transformer_forward_batch:
 .kvc_lp:
     cmp     r9, r14
     jae     .kvh_next
-    vmovups ymm0, [rsi + r9]
-    vmovups ymm1, [r8 + r9]
-    vmovups [rdi + r9], ymm0
-    vmovups [rdx + r9], ymm1
+    COPY_KV_32
     add     r9, 32
     jmp     .kvc_lp
 .kvh_next:
@@ -2988,6 +2996,7 @@ transformer_forward_batch:
     mov     eax, [rsp + 112]
     or      rdx, rax
     mov     rcx, [rbx + CTX_N_HEADS]
+%if !SSE2
     ; an even GQA ratio: each item is two query heads of one KV head, as
     ; transformer_forward (the same bytes as one head at a time)
     mov     eax, [rsp + 116]
@@ -2997,8 +3006,11 @@ transformer_forward_batch:
     jz      .att_single
     shr     rcx, 1
 .att_single:
+%endif
     call    tp_gqa_attn
+%if !SSE2
     mov     qword [rel ga_pair], 0
+%endif
 
     inc     qword [rsp + 144]
     jmp     .att_tok_lp

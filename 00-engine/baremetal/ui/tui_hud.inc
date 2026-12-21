@@ -7,6 +7,7 @@
 ; All colors are read live from `os_theme` in RAM (os/theme.inc)!
 ; ============================================================================
 
+%ifndef BIOS_FB_ONLY
 ; GA102 BAR0 & R610 GSP-RM live telemetry constants
 %define NV_THERM_TSENSOR    0x00020460
 %define NV_PGRAPH_STATUS    0x00400700
@@ -34,6 +35,7 @@
 %define HM_INFERRING        80
 %define HM_THINK_ON         84
 %define HM_IS_35B           88
+%endif
 
 ; ----------------------------------------------------------------------------
 ; fb_rect(edi=x, esi=y, edx=w, ecx=h, r8d=color) - screen-clamped filled rect
@@ -541,6 +543,7 @@ tui_fmt_fixed1:
     ret
 
 ; ----------------------------------------------------------------------------
+%ifndef BIOS_FB_ONLY
 ; tui_draw_seg_bar(edi=x, esi=y, edx=w, ecx=h, r8d=pct_0_100, r9d=fill_col)
 ; ----------------------------------------------------------------------------
 tui_draw_seg_bar:
@@ -1781,12 +1784,19 @@ tui_hud_refresh_cards:
     call net_fmt_ip
     mov rdi,rax
     lea r14,[net_fmt_buf+60]
-    lea rsi,[k_hud_net_p8080]
+    lea rsi,[k_hud_net_port]
     call http_buf_puts
     mov rsi,[net_name_ptr]
     call http_buf_puts
     lea rsi,[k_hud_net_rb]
     call http_buf_puts
+%ifdef BOOT_BIOS
+    cmp byte [net_link_up],0
+    jne .hud_linked
+    lea rsi,[k_hud_net_nolink]
+    call http_buf_puts
+.hud_linked:
+%endif
     mov byte [rdi],0
     mov edi,866
     mov esi,734
@@ -1856,3 +1866,5 @@ tui_clear_chat:
 
 tui_hud_idle_tick:
     jmp wm_idle_tick
+
+%endif

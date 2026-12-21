@@ -1,0 +1,52 @@
+FROM debian:bookworm-slim
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && \
+  apt-get install -y \
+  	bash \
+    binutils \
+    ca-certificates \
+    clang \
+    curl \
+    dosfstools \
+    file \
+    gdisk \
+    git \
+    grub-common \
+    grub-efi-amd64-bin \
+    grub-pc-bin \
+    lld \
+    mtools \
+    nasm \
+    ovmf \
+    python3 \
+    python3-venv \
+    qemu-system-x86 \
+    qemu-user \
+    xorriso \
+    build-essential && \
+  rm -rf /var/lib/apt/lists/*
+
+# The BIOS sources use NASM 3 syntax ([warning push]); /usr/local/bin precedes the packaged nasm in PATH
+ARG NASM_VERSION=3.02
+ARG NASM_SHA256=87336eba53b4acfe917424ab5d500d2b0054d9f5148d35c2273ccf2cfb712f0d
+RUN --mount=type=secret,id=ca,required=false \
+  if [ -s /run/secrets/ca ]; then export CURL_CA_BUNDLE=/run/secrets/ca; fi && \
+  curl -fsSL -o /tmp/nasm.tar.xz "https://www.nasm.us/pub/nasm/releasebuilds/${NASM_VERSION}/nasm-${NASM_VERSION}.tar.xz" && \
+  echo "${NASM_SHA256}  /tmp/nasm.tar.xz" | sha256sum -c - && \
+  mkdir /tmp/nasm-src && tar -xJf /tmp/nasm.tar.xz -C /tmp/nasm-src --strip-components=1 && \
+  cd /tmp/nasm-src && ./configure --prefix=/usr/local && make -j"$(nproc)" && make install && \
+  rm -rf /tmp/nasm.tar.xz /tmp/nasm-src
+
+# Optional CA bundle for TLS-intercepting proxies, supplied via --secret id=ca
+RUN --mount=type=secret,id=ca,required=false \
+  python3 -m venv /opt/venv && \
+  if [ -s /run/secrets/ca ]; then export PIP_CERT=/run/secrets/ca; fi && \
+  /opt/venv/bin/pip install \
+  numpy \
+  huggingface_hub
+
+ENV PATH="/opt/venv/bin:${PATH}"
+
+WORKDIR /workspace

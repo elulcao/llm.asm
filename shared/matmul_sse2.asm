@@ -198,10 +198,13 @@ dequant_row_q8_0:
 ;   q8_xs[b]       : float32 scale = max_abs / 127.0f
 ; ----------------------------------------------------------------------------
 quantize_x_q8_0:
-    mov     rcx, rsi
-    shr     rcx, 5                      ; nb = K / 32
     lea     r9, [rel q8_xw]
     lea     r10, [rel q8_xs]
+%ifdef BIOS_Q4_PAIR
+quantize_x_q8_slot:
+%endif
+    mov     rcx, rsi
+    shr     rcx, 5                      ; nb = K / 32
 
     movaps  xmm12, [rel q8_abs_mask4]
     movss   xmm13, [rel q8_inv_127]
@@ -639,7 +642,12 @@ matmul_set_wq4:
 ;   out  = ((F0 + F1) + (F2 + F3)) + t
 ; Per-row results do not depend on the row partitioning.
 ; ----------------------------------------------------------------------------
-matmul_q4_0_range:
+%macro Q4_RANGE 2
+%1:
+%ifdef BIOS_Q4_PAIR
+    xor     r10d, r10d
+%1 %+ _slot:
+%endif
     push    rbx
     push    rbp
     push    r12
@@ -652,10 +660,20 @@ matmul_q4_0_range:
     jle     .exit
 
     lea     rdx, [rdx + r8 * 4]         ; out_ptr = out + r0 * 4
+%ifidni %2, Q4G_BYTES
+    movdqa  xmm15, [rel q4_mask0fb]
+    pcmpeqw xmm14, xmm14
+    psrlw   xmm14, 15
+%else
     movdqa  xmm15, [rel q4_mask0fw]
     movdqa  xmm14, [rel q4_eightw]
+%endif
     lea     r11, [rel q8_xw]
     lea     rbp, [rel q8_xs]
+%ifdef BIOS_Q4_PAIR
+    add     r11, r10
+    add     rbp, r10
+%endif
     mov     r15, rcx                    ; K
     mov     r13, rcx
     and     r13, -128                   ; K_128
@@ -685,8 +703,8 @@ align 16
 .blk4:
     Q8_PREFETCH [r8 + r10]              ; ~one row ahead (stream continues)
     lea     rdi, [rax + r10]
-    Q4G     rdi, r11 + rbx*2, xmm0, xmm1
-    Q4G     rdi + 32, r11 + rbx*2 + 128, xmm2, xmm3
+    %2      rdi, r11 + rbx*2, xmm0, xmm1
+    %2      rdi + 32, r11 + rbx*2 + 128, xmm2, xmm3
     HADD4D  xmm0, xmm1, xmm2, xmm3, xmm4
     cvtdq2ps xmm0, xmm0                 ; T_4g .. T_4g+3
     movq    xmm2, [r8 + r9*2]           ; 4 fp16 weight scales
@@ -706,7 +724,7 @@ align 16
     cmp     rbx, r15
     jae     .red
     lea     rdi, [rax + r10]
-    Q4G     rdi, r11 + rbx*2, xmm0, xmm1
+    %2      rdi, r11 + rbx*2, xmm0, xmm1
     pxor    xmm2, xmm2
     pxor    xmm3, xmm3
     HADD4D  xmm0, xmm1, xmm2, xmm3, xmm4
@@ -743,6 +761,67 @@ align 16
     pop     rbp
     pop     rbx
     ret
+
+%endmacro
+
+Q4_RANGE matmul_q4_0_range, Q4G
+
+%ifdef Q4_SSSE3
+; Each 64 byte activation block is repacked once before the workers are released.
+q4_pack_bytes:
+    lea     rax, [rel q8_xw]
+%ifdef BIOS_Q4_PAIR
+q4_pack_slot:
+%endif
+    shr     rdi, 5
+    jz      .done
+.block:
+%rep 2
+    movdqa  xmm0, [rax]
+    packsswb xmm0, [rax + 16]
+    movdqa  xmm1, xmm0
+    psrldq  xmm1, 8
+    punpcklbw xmm0, xmm1
+    movdqa  [rax], xmm0
+    movdqa  xmm1, [rel q4_eightb]
+    pmaddubsw xmm1, xmm0
+    movdqa  [rax + 16], xmm1
+    add     rax, 32
+%endrep
+    dec     rdi
+    jnz     .block
+.done:
+    ret
+
+; The unsigned nibble dot is corrected by eight times the paired activation sum.
+; Each pair is bounded by 2 * 15 * 127 before correction and 2 * 8 * 127 after.
+%macro Q4G_BYTES 4
+    movdqu  %3, [%1]
+    movdqu  xmm4, [%1 + 16]
+    movdqa  %4, %3
+    movdqa  xmm5, xmm4
+    psrlw   %4, 4
+    psrlw   xmm5, 4
+    pand    %3, xmm15
+    pand    xmm4, xmm15
+    pand    %4, xmm15
+    pand    xmm5, xmm15
+    pmaddubsw %3, [%2]
+    pmaddubsw xmm4, [%2 + 32]
+    pmaddubsw %4, [%2 + 64]
+    pmaddubsw xmm5, [%2 + 96]
+    psubw   %3, [%2 + 16]
+    psubw   xmm4, [%2 + 48]
+    psubw   %4, [%2 + 80]
+    psubw   xmm5, [%2 + 112]
+    paddw   %3, xmm4
+    paddw   %4, xmm5
+    pmaddwd %3, xmm14
+    pmaddwd %4, xmm14
+%endmacro
+
+Q4_RANGE matmul_q4_0_range_ssse3, Q4G_BYTES
+%endif
 
 ; Q4DQ16 c, s, off : 16 signed int8 codes in c -> 16 floats * s at [rsi + off]
 ;   c is destroyed. Scratch: xmm4..xmm6.
@@ -932,3 +1011,9 @@ alignb 64
 q8_xw:        resb Q8_MAX_K * 2
 alignb 64
 q8_xs:        resb (Q8_MAX_K / 32) * 4
+%ifdef BIOS_Q4_PAIR
+alignb 64
+q8_pair_xw:   resb Q8_MAX_K * 2
+alignb 64
+q8_pair_xs:   resb (Q8_MAX_K / 32) * 4
+%endif

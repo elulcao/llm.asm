@@ -4,7 +4,7 @@ The RTX 3090 path boots from UEFI, starts the signed GA10x GSP-RM firmware, crea
 
 ## LAN console and API
 
-Connect to the IPv4 address and port printed by `/net`. Use the boot token in the built-in chat page at `/` or pass it in an `Authorization: Bearer <token>` header to `/v1/models`, `/v1/chat/completions`, `/apps/<name>` and `/preview` (`POST /v1/chat/completions` requires `Content-Type: application/json`; pass `NASMFLAGS=-DCORS_ALLOW_ANY` at build time if cross-origin browser access is needed). The HTTP Host must be `<appliance-ip>:8080`. `GET /health` returns `{"status":"ok"}`. Writable HTML, including the `patch_web_ui` preview, is sandboxed. The credential-entry page comes from the EFI image.
+Connect to the IPv4 address and port printed by `/net`. Use the boot token in the built-in chat page at `/` or pass it in an `Authorization: Bearer <token>` header to `/v1/models`, `/v1/chat/completions`, `/screenshot`, `/apps/<name>` and `/preview` (`POST /v1/chat/completions` requires `Content-Type: application/json`; pass `NASMFLAGS=-DCORS_ALLOW_ANY` at build time if cross-origin browser access is needed). The HTTP Host must be `<appliance-ip>:8080`. `GET /health` returns `{"status":"ok"}`. `GET /screenshot` returns the screen as a BMP image (`curl -H "Authorization: Bearer <token>" http://<appliance-ip>:8080/screenshot -o screen.bmp`). Writable HTML, including the `patch_web_ui` preview, is sandboxed. The credential-entry page comes from the EFI image.
 
 Only the local keyboard or serial console can enable remote tools with `/httptools on`. The local `/tools` permission must also be on. `/httptools off` or `/reset` disables remote tools again. The listener uses plaintext HTTP. [Security and disclosure policy](../../SECURITY.md)
 
@@ -45,6 +45,38 @@ make verify
 ```
 
 Build products are `build/BOOTX64.EFI`, `build/baremetal-m0.iso` and `build/baremetal-m0.img`. The image files contain the model and firmware. Git ignores all three.
+
+## Containerized image build
+
+The top of `Makefile` selects the environment. On Linux, `make` runs natively. On other hosts, or with `USE_DOCKER=1`, every goal runs inside the `llmasm-build` image (`tooling/Dockerfile.build`, `linux/amd64` because the GRUB x86 packages do not exist on arm64, emulated on Apple Silicon). The image is built on first use. A CA bundle at `~/.config/certs/ca-bundle.pem` is passed as an optional build secret for TLS-intercepting proxies and is used by pip only. `DOCKER_CA=` disables it, and `USE_DOCKER=0` forces the native path.
+
+```sh
+make nvprobe
+make docker-image-force
+```
+
+`buildusb-writeusb.sh` is Linux-only (`lsblk`, `findmnt`, GNU `stat`). The container builds the image file, and the USB write runs on the host with `dd`, because the container has no access to host block devices.
+
+```sh
+docker run --platform=linux/amd64 --rm -it -v "$PWD/../..":/workspace -w /workspace \
+  -v "$HOME/.cache/huggingface":/root/.cache/huggingface:ro \
+  -v "$HOME/.cache/llm.asm":/root/.cache/llm.asm:ro \
+  llmasm-build ./buildusb-writeusb.sh 4b --target ga10x --build-only
+```
+
+The image is written to `scratch/usb/llm-asm-<target>-<model>.img`. Inputs are the GGUF files in the Hugging Face cache, `gsp_ga10x.bin` under `~/.cache/llm.asm/firmware/610.43.02/`, and `models/qwen3-0.6b-q8_0.asmbin` (build test manifest only). The script needs NASM 2.16 or newer. Debian bookworm ships 2.16, and the script also searches `.tools/nasm/bin` and `scratch/nasm/bin`. Write the result from the host with `dd`, or run `./buildusb-writeusb.sh MODEL DRIVE` on a Linux host.
+
+`make nvprobe-usb DRIVE=<disk>` builds the probe image and writes it with `buildusb-writeusb.sh --image`, which lists external USB disks of 64 GiB or less, asks for the drive name as confirmation, and runs `dd` on macOS or Linux. Without `DRIVE`, exactly one such disk must be attached.
+
+### Target hardware status
+
+| Host component | Status |
+| --- | --- |
+| EVGA GTX 1060 6 GB (Pascal GP106, `10de:1c03`) | No target profile and no driver. `00-engine/targets/` holds ad10x, ga10x, gb20x, gk210 and gv100 only, and the kernels are SM86 SASS. An image built today does not drive this GPU. |
+| 2x Intel Xeon X5680 (Westmere, SSE4.2) | The loader is a UEFI PE image with no legacy BIOS path. The board firmware must provide UEFI boot from USB. CPU feature use (AVX family, x2APIC) is not audited for Westmere. |
+| 36 GB ECC DDR3 | Not audited. The loader reads the EFI memory map. |
+
+A Pascal image requires a new `00-engine/targets/nvidia-gp10x.mk` profile and a `drivers/nvidia_gp10x` tree, following `drivers/template/README.md`.
 
 ## Shell and evidence
 

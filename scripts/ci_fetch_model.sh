@@ -88,4 +88,6 @@ for q in "${QUANTS[@]}"; do
     ls -l "$OUT"
     sha256sum "$OUT"
 done
-rm -rf "$DIR"   # free runner disk; the .asmbin files are all the tests need
+if [[ ${KEEP_BF16:-0} != 1 ]]; then
+    rm -rf "$DIR"
+fi
