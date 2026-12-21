@@ -1,0 +1,469 @@
+# `kernels/sm61/`: Pascal GP106 kernel pack (GTX 1060)
+
+SASS pack for `TARGET=nvidia-gp10x`.
+
+Scalar and vector addition, two FP32 matrix products, residual addition and gate multiplication are provided. A small synthetic decoder is included in the BIOS payload. BIOS images can be built for Qwen3 0.6B, 1.7B and 4B. The original 0.6B Q8 recovery image was verified on GP106. `BOOTX64_QWEN35.EFI` remains unsupported for SM61.
+
+| File | What it is |
+| --- | --- |
+| `sass_sm61.inc` | NASM encodings and the group and control-word macros |
+| `kernels_sm61.asm` | Exports the aligned SM61 kernel pack |
+
+## BIOS compute check
+
+After `GP10X READY`, a single thread is launched with a 64 bit output pointer at
+`c[0][0x140]` and the words 19 and 23 at offsets `0x148` and `0x14c`.
+The sum is stored by STG.E. A separate completion word is released by QMD v2.1
+after a system memory barrier. Both values are checked before
+`SM61 PASS result=0000002A` is printed. On timeout or mismatch, the result,
+completion word, queue pointers and GR interrupt status are printed.
+An untouched output is indicated by `FFFFFFFF`.
+
+## Parallel vector check
+
+After the scalar check passes, four blocks of 64 threads are launched with a
+separate completion word. Pointers to A, B and the output are passed at offsets
+`0x140`, `0x148` and `0x150`. All three arrays must fit below 4 GiB.
+Exactly 256 elements are required because no bounds check is included.
+
+For index `i = 64 * blockIdx.x + threadIdx.x`, the inputs are `i*i + 19` and
+`3*i + 23`. Every output is checked against the CPU sum after completion.
+Success is reported as `SM61 VADD PASS 256/256`. On mismatch, the first failing
+index, expected sum and actual value are printed in hexadecimal.
+
+## FP32 matrix check
+
+After vector addition passes, two 16 × 16 matrices are multiplied in row major
+order using the same pointer layout as the vector check. One row is assigned
+to each of 16 blocks. Each of 16 threads computes one column of that row
+with 16 fused multiply and add instructions.
+
+The inputs are signed bytes scaled by 1/8. Every partial sum is a multiple of
+1/64 with an absolute value at most 4096, so no rounding is required.
+All 256 output words are compared bit for bit with an SSE reference.
+The first and last expected values are 434.28125 and 229.3125.
+
+Success is reported as `SM61 MATMUL PASS 256/256`. On mismatch, the index
+is printed as `16 * row + column` in hexadecimal, followed by the expected
+and actual FP32 bit patterns. An untouched output reads `FFFFFFFF`.
+
+## Tiled FP32 matrix check
+
+The same signed inputs and CPU reference are used for `k_matmul_tiled_f32`.
+Four blocks of 64 threads are required. Block `b` covers tile row `b >> 1`
+and tile column `b & 1`. Thread `t` covers local row `t >> 3` and column
+`t & 7`. Each block is assigned 512 bytes of shared memory and one barrier.
+
+For each half of the dot product, one word per thread is loaded from each
+input. The two 8 × 8 tiles are stored at shared byte offsets 0 and 256.
+Both warps are synchronized before reading the tiles and before storage
+is reused. The 16 products are accumulated in order. Across all blocks,
+1,024 global input words are loaded, compared with 8,192 in the row kernel.
+No speedup has been measured.
+
+## FP32 transformer checks
+
+The same three pointer slots and 256 element launch shape as vector addition
+are used by both kernels. Residual addition computes `A[i] + B[i]`.
+Gate multiplication computes `A[i] * B[i]` with an already activated gate.
+No activation function is applied. The signed eighths are regenerated for
+each check and all output words are compared with SSE results.
+
+The following lines are expected after the original matrix check.
+
+```text
+SM61 TILED PASS 256/256
+SM61 RESIDUAL PASS 256/256
+SM61 GATE PASS 256/256
+```
+
+## Hardware verification
+
+All six checks were verified in a GP106 BIOS boot. The scalar result was 42.
+All 256 words matched for vector addition, both matrix products, residual
+addition and gate multiplication.
+
+All 22 decoder stages passed on GP106 with `RRO.EX2` before `MUFU.EX2` in
+softmax and SiLU. All 176 output values matched the reference within the
+absolute tolerance of 0.0001. For prompt IDs 2 and 5, token 3 was selected
+from the GPU logits and `SM61 DECODER PASS` was displayed.
+
+The 28 layer Qwen3 0.6B Q8 recovery image was verified on a GTX 1060.
+The model CRC32 and all three Q8 projection widths (1024, 2048 and 3072)
+passed. Ten layers were cached in VRAM and the remaining weights were staged.
+The Dell T5500 displayed `VBE 1024 x 768   BAR3` with the `GTX1060` label,
+6144 MiB of VRAM and about 1.5 tokens per second. No SSE2 projection
+fallback was reported. The following response was generated
+for `Say hello.` before the interactive prompt was displayed.
+
+```text
+Hello! How can I assist you today?
+```
+
+## Single layer decoder
+
+A deterministic next token check is generated by `transformer.py` for prompt
+IDs 2 and 5. Eight channels, one attention head and eight vocabulary entries
+are used. The embedding lookup is performed at build time. Synthetic weights
+are used to validate the computation. No linguistic meaning is assigned to
+the token IDs.
+
+Each of 22 kernels is launched with one block of eight threads. A common
+workspace pointer is supplied at `c[0][0x140]`. Every output is initialized
+to NaN. Only GPU results are used as inputs to subsequent kernels. Reference
+values are stored separately in the BIOS payload.
+
+1. Both embeddings are normalized using weighted RMSNorm with epsilon 1e-5.
+   Each sum of squares is reduced by three butterfly shuffles.
+2. Keys and values are projected for both positions. Only the final query
+   is required. All projections use column major signed INT8 weights with
+   scale 1/256 and FP32 accumulation.
+3. RoPE is applied to the query and key at position one. Position zero has
+   identity rotation. Both visible attention scores are normalized with
+   a maximum subtraction and softmax. The second probability is obtained
+   from one minus the first.
+4. The mixed values are projected and added to the final embedding.
+   RMSNorm, gate and up projections, SiLU, elementwise multiplication,
+   down projection and a residual addition form the feedforward block.
+5. Final RMSNorm and vocabulary projection produce eight logits.
+   The next token is selected on the CPU from the GPU logits.
+
+Every stage is checked against a Python reference with absolute tolerance
+0.0001. A timeout, invalid completion, nonfinite output or mismatch stops
+the run. Expected final lines for the default fixture are shown below.
+
+```text
+LOGITS PASS 8/8
+SM61 NEXT TOKEN=00000003
+SM61 DECODER PASS
+```
+
+The packed fixture starts with three little endian 32 bit words for workspace
+size, stage count and expected token. The workspace is followed by each
+64 byte stage header and its code. Each header contains a 24 byte name,
+code size, output byte offset and eight FP32 reference values.
+
+## Qwen3 BIOS images
+
+From the repository root, a diagnostic image can be built without a checkpoint.
+NASM, Python 3 and the GP10X firmware directory are required.
+
+```sh
+export FIRMWARE="$HOME/.cache/llm.asm/firmware/linux-firmware"
+make -B -C 00-engine/baremetal USE_DOCKER=0 gp10x-qwen-demo
+```
+
+The raw BIOS image is written to `00-engine/baremetal/build/qwen/diagnostic.img`.
+The existing driver image is left untouched. Usable RAM is required from 64 MiB
+through the first GiB. Each dot during disk loading and VRAM upload represents
+16 MiB. After the small decoder passes, two synthetic layers are exercised with
+a byte vocabulary and the same projection widths as the pretrained model.
+The expected greedy output is fixed by the synthetic embedding table. Language
+quality cannot be assessed with these weights. The three successful checks
+are printed on COM1. The reply is shown in the dashboard.
+
+```text
+Q8 K=0x00000400 PASS
+Q8 K=0x00000800 PASS
+Q8 K=0x00000C00 PASS
+AAAA
+Type /help for commands.
+  You>
+```
+
+If the exported model is absent, curl, sha256sum and access to Hugging Face
+are required. If NumPy cannot be imported by the active Python interpreter,
+the project environment at `scratch/venv` is created or reused. A NumPy wheel
+is installed there if needed. Package index access is required for an uncached
+wheel. The system Python installation is left unchanged.
+
+```sh
+make -B -C 00-engine/baremetal USE_DOCKER=0 gp10x-qwen-fetch
+```
+
+The pinned source files are verified and retained under `models/qwen3-0.6b-bf16`.
+An existing `models/qwen3-0.6b-q8_0.asmbin` is reused. For an offline build,
+`gp10x-qwen-img MODEL=/absolute/path/to/model.asmbin` can be used instead.
+Tied embeddings and FP16 block scales are required. A single precision is
+used for all projections and the tied head. ASML v2 is used for Q8_0 and
+ASML v4 for Q4_0. Mixed precision, GGUF and Q4_K_M files are rejected.
+
+| Qwen3 | Layers | Formats | Projection widths |
+| --- | ---: | --- | --- |
+| 0.6B | 28 | Q8_0, Q4_0 | 1024, 2048, 3072 |
+| 1.7B | 28 | Q8_0, Q4_0 | 2048, 6144 |
+| 4B | 36 | Q4_0 | 2560, 4096, 9728 |
+
+For a local Hugging Face checkpoint, the following commands are run at
+the repository root with NumPy installed and firmware configured. Each
+recovery build replaces the same output image. Only one build can be run
+at a time because the generated BIOS includes are shared.
+
+```sh
+python3 scripts/export_weights.py --model-dir models/qwen3-1.7b-bf16 \
+  --out models/qwen3-1.7b-q8_0.asmbin
+make -C 00-engine/baremetal USE_DOCKER=0 gp10x-qwen-recovery \
+  MODEL="$PWD/models/qwen3-1.7b-q8_0.asmbin"
+
+python3 scripts/export_weights.py --model-dir models/qwen3-4b-bf16 \
+  --quant q4_0 --embed-quant q4_0 --out models/qwen3-4b-q4_0.asmbin
+make -C 00-engine/baremetal USE_DOCKER=0 gp10x-qwen-recovery \
+  MODEL="$PWD/models/qwen3-4b-q4_0.asmbin"
+```
+
+A contiguous E820 RAM region is required from 64 MiB through the end of
+the sector-rounded model plus 64 MiB of heap, with a minimum end address
+of 1 GiB. For the standard tokenizer the required end is about 1.84 GiB
+for 1.7B Q8 and 2.24 GiB for 4B Q4. The KV cache is allocated separately
+in high RAM when available. At 8192 tokens the 36 layer cache uses 2.25 GiB.
+The exact low RAM end is printed by `bios/qwen_build.py --model FILE --check-only`
+when run from `00-engine/baremetal` with the firmware and decoder includes built.
+The larger profiles and full cache path require physical GP106 verification.
+
+
+The model is placed at LBA 2048 in `00-engine/baremetal/build/qwen/qwen3.img`.
+An optional recovery image can be built from the same exported model.
+
+```sh
+make -B -C 00-engine/baremetal USE_DOCKER=0 gp10x-qwen-recovery
+```
+
+In `00-engine/baremetal/build/qwen/qwen3-recovery.img`, a second copy of
+the model is aligned to the next MiB. After three failed BIOS reads of a
+model block, the same block is requested from the second copy. A successful
+backup read is marked with `R`. If both copies fail, the request size is
+halved down to one sector. The last attempted physical LBA is reported on
+failure. The full model CRC32 is checked in RAM before upload to VRAM.
+The recovery image requires about 1.2 GiB of USB space. No USB device is
+written by these build targets.
+
+To write the recovery image, verify the drive name and capacity before
+confirming. **All data on the selected drive will be erased.**
+
+```sh
+./buildusb-writeusb.sh --image 00-engine/baremetal/build/qwen/qwen3-recovery.img
+```
+
+On the T5500, a PRAMIN readback failure at `0x1DFFFFFC` and an SM61
+transfer failure in `[0x1D2D2000, 0x1D338000)` were observed within
+the same 16 MiB region. At 512 MiB the first write was consumed by the
+queue with no completion and GR_INTR 0x00200000. The trap cause is
+unconfirmed. The default model cache is limited to 64 through 448 MiB,
+below both observed failures. Seven complete 4B Q4_0 layers (379 MiB)
+fit. GPU execution from this cache requires hardware verification.
+
+A separate image with no model upload can be built from `00-engine/baremetal`.
+All projections are staged through coherent RAM and submitted to SM61.
+The dashboard is marked STAGED and zero cached MiB is expected.
+
+On the T5500 with a GTX 1060, two chat replies were completed with the
+staged 4B Q4_0 build. All three projection widths were checked. During
+the third reply, 0.2 tok/s was displayed after 10 generated tokens with
+129 input and history tokens, 0 MiB cached and SM61 projections active.
+Prompt processing time is excluded from the displayed decode rate.
+
+The staged recovery image can be built with the following command.
+
+```sh
+python3 bios/qwen_build.py --model ../../models/qwen3-4b-q4_0.asmbin --recovery --stage-only
+```
+
+The output is `build/qwen/qwen3-recovery-staged.img`. The default cache
+policy can also be built under a separate filename with `--low-vram`.
+The 512 MiB placement for larger caches is retained under `--full-vram`
+for diagnostics. Trap, GPC and MMU status are printed on launch failure.
+
+### Automatic projection selection
+
+From `00-engine/baremetal`, a separate `build/qwen/qwen3-recovery-auto.img`
+can be built for a single boot comparison.
+
+```sh
+python3 bios/qwen_build.py --model ../../models/qwen3-4b-q4_0.asmbin --recovery --auto
+```
+
+In AUTO mode the model is mapped into the GPU address space in coherent
+system RAM. No model cache is allocated in VRAM. A complete forward pass
+with logits at position zero is timed once per backend before the greeting.
+The faster backend is selected for chat, with SM61 preferred on a tie.
+The selection is shown under Projections. SSE2 is selected if the mapping
+or flush fails, a launch times out, a checked row disagrees with the CPU,
+or a nonfinite GPU result is detected.
+
+For 4B Q4_0, direct reads allow up to 6,144 rows per launch. The four
+projections per layer require 7 launches instead of 139, and the tied
+head requires 25 instead of 524. A full decode step requires 277 launches
+instead of 5,528. Weights are read over PCIe on every GPU pass.
+
+On the T5500, 3.8 tok/s was displayed at READY after more than 700
+generated tokens with 4B Q4_0 in AUTO mode. SSE2 CPU was selected.
+All three GPU widths were checked during startup. The launch counter
+is based at chat initialization, so zero launches were counted during
+chat. The reason for CPU selection and the direct SM61 decode rate
+cannot be determined from the dashboard.
+
+### VRAM cache
+
+A single VRAM allocation is requested for all layers and the tied head.
+On allocation failure, the largest prefix of complete layers that fits is
+cached. Model data is transferred through the 408 KiB coherent host buffer
+by an SM61 copy kernel. Bulk PRAMIN writes are avoided. Each chunk is read
+back by a second launch and compared in full against RAM. On a mismatch,
+the cache is discarded and projections are staged through the same buffer.
+On a missing or invalid release, the buffer is left untouched and SSE2 is
+selected for the boot. The diagnostic image halts on that failure.
+Full residency is reported as `All layers and tied head cached in VRAM.`
+Upload launches are excluded from the dashboard count. For the 4B Q4_0
+profile, three widths checked, increasing GPU
+launches and `SM61 GPU` are expected after the greeting.
+
+Each projection is computed on SM61 with one warp per row. The first and last
+rows of every launch are checked against SSE2, and nonfinite outputs are
+rejected. On a projection timeout, the model offset and queue status are printed.
+The diagnostic image halts. In the pretrained image, unfinished rows and
+subsequent projections are computed on the CPU for the rest of the boot.
+This slower mode is identified by `SSE2 projections for this boot.`
+One dot per completed prompt token is sent to COM1. The local chat shows
+READING during prefill, REPLYING during generation and READY at the prompt.
+Input and streamed replies are wrapped at spaces where possible. A word longer
+than a row is split. Input is reflowed after backspace.
+Tokenization, embedding lookup, normalization, RoPE, attention, KV storage,
+activation functions, residuals and sampling are handled on the CPU.
+Attention heads are distributed across the started processors through
+the BIOS work queue. Each head has separate score and output buffers.
+The single processor path computes the entire range directly.
+
+The startup prompt `Say hello.` is excluded from chat history. Input from COM1
+or a translated PS/2 keyboard is limited to 383 bytes per turn. Previous turns
+are retained in the KV cache while at least 64 answer slots can be reserved
+after the new prompt and chat template. When space runs short, a fresh
+conversation is started automatically with a visible notice. Previous text
+remains on screen but is excluded from the new prompt. An input that cannot
+fit by itself is rejected without changing history. Replies can use all
+remaining slots in the 1024 token window. A notice is printed if generation
+reaches the window boundary before an end token. Greedy decoding is used
+unless the prompt is prefixed with `~` for sampling with temperature 0.7, top k 40 and top p 0.9.
+
+## Claude Code on the T5500 LAN
+
+With the 8192 token BIOS NET image, Claude Code can be launched from the
+repository root with Python 3 and the [local adapter](../../../scripts/claude_t5500.py).
+The bearer token is entered at a hidden Zsh prompt.
+
+```zsh
+read -rs 'T5500_TOKEN?BIOS token: ' && print
+T5500_TOKEN="$T5500_TOKEN" python3 scripts/claude_t5500.py
+unset T5500_TOKEN
+```
+
+The default address is `192.168.1.81`. An alternative can be supplied through
+`T5500_HOST=host:port`. Use a trusted LAN. The token, prompts, file contents
+and command results are sent to the BIOS over plain HTTP.
+
+Read, Write, Edit and Bash are run by Claude Code on the client under its
+default permission mode. Review proposed changes and commands. Configuration
+is temporary, so the setup prompts can recur. For a short interactive check,
+ask for a small file to be read, one line to be edited and the diff to be shown.
+
+Each BIOS reply is buffered. Only a complete, standalone Qwen tool call
+for an offered tool is converted to a Messages tool request. Results are
+included in the next turn. Tool selection depends on model output. The
+output budget is 1024 tokens and automatic compaction is disabled. Use
+`/clear` between tasks and keep file reads and command output small.
+
+The client loop can be tested with a simulated BIOS and a temporary file.
+The test permits Read, Write, Edit and `pwd` in that session.
+
+```sh
+TEST_CLAUDE_CLI=1 python3 scripts/test_claude_t5500.py
+```
+
+## Pascal BIOS dashboard
+
+After the model is loaded, the largest compatible 32 bit VBE graphics mode
+between 800×600 and 1280×800 is selected. For the color VGA dashboard, hold either **Shift**
+key through the end of disk loading. VGA text is also used when a suitable
+linear framebuffer is unavailable. COM1 output is retained in both modes.
+On GP106 the framebuffer is checked against BAR1 first. A second candidate
+window is available when the PCI BIOS reports a 64 bit BAR3 below 4 GiB.
+The BAR3 size is probed only for a surface inside the reserved display range.
+PCI memory decoding is temporarily disabled during sizing. The original BAR
+and command register are restored before mode selection. The full surface,
+including row padding, must fit within the measured BAR3 and the first
+32 MiB of VRAM. Both apertures use the same GPU page tables. If PCI BIOS
+configuration is unavailable, the legacy BAR1 alignment assumption is retained.
+
+The startup greeting is separated from the first user turn. Successful Q8
+checks and the automatic input prompt are sent to COM1. Errors remain visible.
+The VGA dashboard uses 80×25 text cells. The VBE conversation uses 10×18
+pixel cells with vertically doubled bitmap rows. Common curly quotes, dashes,
+bullets, ellipses and nonbreaking spaces are approximated with single ASCII
+characters. Each unsupported UTF-8 character is
+shown as one question mark, including characters split across model tokens.
+Original UTF-8 bytes are retained on COM1.
+
+Four commands are handled locally in both modes.
+
+| Command | Result |
+| --- | --- |
+| `/display` | The active VBE resolution and window are shown when known. On address rejection, the last candidate, BAR1 and available BAR3 information are shown. |
+| `/context` | The prompt includes previous turns and separators. The generated count covers the latest reply. |
+| `/reset` | Chat history and counters are cleared. Visible text is retained. |
+| `/help` | Commands and the sampling prefix are listed. |
+
+A command with a single omitted, added, substituted or transposed character
+is suggested locally. No command is executed and no context is consumed.
+Other input is passed to Qwen.
+
+The GPU panel shows submitted projection launches and the number of projection widths
+checked. The memory bar shows the model cache as a fraction of detected VRAM.
+The inference panel uses the same token counts as `/context`.
+Decode speed is shown after the second output token and excludes prefill.
+The context bar changes color at 768 and 960 tokens. At 960 tokens a reset
+hint is shown before the next turn would require a fresh conversation.
+On screens at least 700 pixels tall, the last 70 decode intervals are plotted
+on a scale of 0 to 4 tokens per second. The numeric average is uncapped.
+The active projection backend is indicated by SM61 GPU or SSE2 CPU.
+Ampere sensor registers are not used.
+
+### Dashboard verification
+
+The renderer test in [Build and test](#build-and-test) covers VGA text,
+padded framebuffers at 800×600, 1024×768 and 1280×800, word wrapping,
+backspace, punctuation, graph bounds and the chat budget.
+Under QEMU, the full recovery image reached 1280×800 graphics with standard
+VGA and a virtio disk. Text fallback was verified with Cirrus in a shortened
+boot. Both runs ended at GPU detection because no GP106 was present.
+
+The next hardware check is the revised chat layout and automatic context
+restart on the T5500. The [hardware baseline](#hardware-verification)
+predates these changes.
+
+Pending checks and their status are tracked in
+`openspec/changes/t5500-gtx-1060-hardware/tasks.md`.
+
+## Networking
+
+Remote inference over Wi-Fi is deferred until the chat checks pass.
+The T5500 has an Intel AX200 (`8086:2723`) and no Ethernet cable. The BIOS
+image has no working Wi-Fi driver or remote inference endpoint.
+
+The BCM5761 probe and `/network` command are excluded from standard BIOS
+images. They are available only when `BIOS_ETHERNET_DIAGNOSTICS` is defined
+during assembly. Local chat works without a network connection.
+
+## Build and test
+
+```sh
+make -C 00-engine/kernels/sm61 test
+make -C 00-engine/baremetal USE_DOCKER=0 gp10x-qwen-test
+make -C 00-engine/baremetal bios-dashboard-test
+make -C 00-engine/baremetal gp10x-acr-test bios-img FIRMWARE=/path/to/linux-firmware
+```
+
+The dashboard test runs on x86 Linux or through the Makefile's Docker
+target on macOS. The standalone decoder test interprets generated
+instructions without NASM.
+The kernel test also interprets NASM output on the CPU. The GP10X test checks
+launch descriptors, kernel copies and output validation. GPU scheduling,
+barrier behavior and actual execution require a GP106 boot.

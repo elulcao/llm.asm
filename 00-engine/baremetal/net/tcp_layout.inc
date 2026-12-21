@@ -1,7 +1,12 @@
-%define TCP_LISTEN_PORT     8080
+%include "net/net_port.inc"
 %define TCP_MAX_CONNS       32
 %define TCP_TCB_SIZE        64
+%ifdef BIOS_NET
+%define TCP_RX_BUF_CAP      65536       ; 64 KiB per connection, the largest 16-bit advertised window
+%define HTTP_MSG_TEXT_CAP   61440       ; decoded message text of one request (agent system prompts)
+%else
 %define TCP_RX_BUF_CAP      24576       ; 24 KiB per connection (fits multi-turn JSON)
+%endif
 %define TCP_TX_BUF_CAP      16384       ; 16 KiB sliding TX retransmit window
 %define TCP_MSS             1400        ; safe max payload per TX segment
 

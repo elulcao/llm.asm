@@ -1,0 +1,37 @@
+schema: spec-driven
+skillsScope: project
+
+context: |
+  Target is a bare-metal BIOS chat for Qwen3 0.6B, 1.7B and 4B on a Dell T5500 with a GTX 1060 (GP106, SM61). Hardware results arrive as screen photos across sessions and different AI agents.
+  Task and spec wording stays agnostic to specific captures, prompts and counter values. A capture only closes a task for the build it shows; the revised build is identified by the decode chart label `0 to 4 tok/s`.
+  BIOS say macro replaces RDI with a string pointer and AL is used by puts. Diagnostic values in RDI and RAX are saved before say is invoked (bios/platform.inc).
+  The Pascal dashboard is assembled with BIOS_FB_ONLY. Screen geometry is bounded in bios/vbe.inc and checked against ui_buf in bios/dashboard.inc and the padded framebuffer test.
+  The GP106 framebuffer is checked against BAR1 and a size-verified BAR3, with the same VRAM identity map for both (gp10x_bar_init). The VBE handoff at 0xA300 records the window. BAR3 scanout is verified on hardware.
+  ui_active selects console dispatch. A zero framebuffer address selects the VGA renderer, so both paths are exercised with /display and /context. Command dispatch precedes tokenization in bios/qwen.inc.
+  The chat cache retains completed turns. The assistant terminator and newline are supplied with the next prompt, and the startup greeting is excluded. The absolute cache position is tracked apart from the prompt buffer index. At least 64 answer slots are reserved before prefill. On automatic restart the two separator tokens are skipped and the cache position resets to zero.
+  Machine: 36 GB RAM (9 x 4 GB PC3-10600R ECC), two Intel Xeon X5680 3.33 GHz (Westmere, SSE4.2, no AVX), EVGA GTX 1060 6 GB, onboard Broadcom NetXtreme BCM5761 (PCI 14e4:1681, Linux tg3) and an Intel Wi-Fi 6 AX200 (8086:2723, Linux iwlwifi). Multicore SSE2 projection fallback is available. QWEN_CONTEXT (bios/bios.inc) is bounded by the model header max_seq, not by RAM or VRAM.
+  Full model caching and larger BIOS profiles require hardware verification. Uniform Q4_0 is required for 4B, including the tied embedding.
+  Hardware baseline: Qwen3 0.6B Q8, ten cached layers, staged weights, all three projection widths pass without SSE2 fallback (00-engine/kernels/sm61/README.md).
+  Hardware state lives in openspec/changes/t5500-gtx-1060-hardware/tasks.md. Agents update it when state changes, so work continues in any agent.
+
+# Per-artifact rules (optional)
+# Add custom rules for specific artifacts.
+# Example:
+#   rules:
+#     proposal:
+#       - Keep proposals under 500 words
+#       - Always state what is out of scope
+#     tasks:
+#       - Break tasks into chunks of max 2 hours
+
+# Per-operation guidance (optional)
+# Add advisory guidance for how apply and archive work should be conducted.
+# This is separate from artifact rules above.
+# Example:
+#   operations:
+#     apply:
+#       guidance:
+#         - Keep test summaries concise
+#     archive:
+#       guidance:
+#         - Summarize the archive outcome before finishing

@@ -8,12 +8,15 @@
 
 ; PCI ID table entry layout (16 bytes per supported NIC SKU, 100% PIC-safe!):
 ;   +0  : dd pci_dev_vendor  ((device_id << 16) | vendor_id; 0 = end)
-;   +4  : dd bar_index       (firmware-assigned MMIO BAR)
+;   +4  : db bar_index       (firmware-assigned MMIO BAR)
+;   +5  : db flags           (NET_PCI_F_*), +6: dw 0
 ;   +8  : dd name_rel_off    (offset from net_pci_id_table to name zstr)
 ;   +12 : dd ops_rel_off     (offset from net_pci_id_table to driver vtable)
 %define NET_PCI_ENTRY_SIZE  16
 %define NET_PCI_DEV_VENDOR  0
 %define NET_PCI_BAR         4
+%define NET_PCI_FLAGS       5
+%define NET_PCI_F_PCH       1           ; Intel PCH LAN (I219): e1000_pch_bringup
 %define NET_PCI_NAME_OFF    8
 
 %define NET_PCI_OPS_OFF     12
@@ -61,7 +64,15 @@ net_init:
     mov eax,[rdi+4]
     mov [net_pci_id],eax
     call net_match_pci_id
-    mov ecx,[rax+NET_PCI_BAR]
+    movzx ecx,byte [rax+NET_PCI_BAR]
+    movzx edx,byte [rax+NET_PCI_FLAGS]
+    mov [net_pci_flags],dl
+%ifdef BOOT_BIOS
+    mov rdx,[rdi+8+rcx*8]              ; BIOS BARs are mapped by the driver itself
+    test rdx,rdx
+    jz .unavailable
+    mov [net_mmio],rdx
+%else
     lea rdx,[pci_list]
     mov rsi,rdi
     sub rsi,rdx
@@ -71,6 +82,7 @@ net_init:
     je .unavailable
     mov rdx,[rdi+8+rcx*8]
     mov [net_mmio],rdx
+%endif
 
     lea rdx,[net_pci_id_table]
     movsxd rcx,dword [rax+NET_PCI_NAME_OFF]
@@ -80,6 +92,36 @@ net_init:
     add rcx,rdx
     mov [net_ops],rcx
 
+%ifdef BOOT_BIOS
+    push rbx
+    mov edi,[rdi]                      ; bdf
+    mov ebx,edi
+    mov esi,4
+    call pci_read32
+    and eax,0xffff                     ; keep the command word, drop write-1-clear status bits
+    and eax,~0x0004                    ; no DMA with firmware's descriptor bases
+    or eax,0x0402                      ; MMIO on, INTx disabled
+    mov edi,ebx
+    mov esi,4
+    mov r8d,eax
+    call pci_write32
+    call net_hw_init
+    test eax,eax
+    jz .done
+    mov edi,ebx
+    mov esi,4
+    call pci_read32
+    and eax,0xffff
+    or eax,0x0004                      ; DMA only after new rings are installed
+    mov edi,ebx
+    mov esi,4
+    mov r8d,eax
+    call pci_write32
+    mov eax,1
+.done:
+    pop rbx
+    ret
+%else
     push rbx
     mov rbx,[net_ecam]
     mov ax,[rbx+4]
@@ -93,6 +135,7 @@ net_init:
 .done:
     pop rbx
     ret
+%endif
 .unavailable:
     xor eax,eax
     ret

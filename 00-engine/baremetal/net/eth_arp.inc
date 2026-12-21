@@ -264,6 +264,7 @@ net_fmt_mac:
 
 ; ----------------------------------------------------------------------------
 ; net_arp_update(edi=ip_nbo, rsi=mac6_ptr)
+; Clobbers only rax: net_ipv4_rx keeps its unicast flag in r8d across it.
 ; Updates or inserts (ip, mac) in the 16-entry ARP table.
 ; ----------------------------------------------------------------------------
 net_arp_update:
@@ -279,6 +280,7 @@ net_arp_update:
     push r12
     push r13
     push r14
+    push r8                             ; scratch: best victim age
     mov r12d,edi                        ; ip
     mov r13,rsi                         ; mac6
     call net_now_ms
@@ -324,10 +326,51 @@ net_arp_update:
     mov word [rbx+10],1
     mov [rbx+12],r14d
 .out:
+    pop r8
     pop r14
     pop r13
     pop r12
     pop rdx
+    pop rcx
+    pop rbx
+.ret:
+    ret
+
+; ----------------------------------------------------------------------------
+; net_arp_refresh(edi=ip_nbo, rsi=mac6_ptr)
+; RFC 826 merge: if ip is in the table, store the new MAC and reset the
+; entry's age. Never inserts. Clobbers only rax.
+; ----------------------------------------------------------------------------
+net_arp_refresh:
+    test edi,edi
+    jz .ret
+    cmp edi,0xffffffff
+    je .ret
+    test byte [rsi],1                   ; ignore multicast/broadcast source MAC
+    jnz .ret
+    push rbx
+    push rcx
+    lea rbx,[net_arp_table]
+    xor ecx,ecx
+.lp:
+    cmp word [rbx+10],0
+    je .nxt
+    cmp [rbx+0],edi
+    je .hit
+.nxt:
+    add rbx,ARP_ENTRY_SIZE
+    inc ecx
+    cmp ecx,ARP_TABLE_SIZE
+    jb .lp
+    jmp .out
+.hit:
+    mov eax,[rsi+0]
+    mov [rbx+4],eax
+    mov ax,[rsi+4]
+    mov [rbx+8],ax
+    call net_now_ms
+    mov [rbx+12],eax
+.out:
     pop rcx
     pop rbx
 .ret:
@@ -557,22 +600,30 @@ net_arp_rx:
 
     push rbx
     mov rbx,rdi
-    ; Always learn sender (SPA, SHA) if SPA != 0
-    mov edi,[rbx+14]
+    ; RFC 826 reception: a sender already in the table gets its MAC
+    ; refreshed; a new sender is added only when the packet targets us.
+    ; Learning every ARP on the LAN churned the 16 entries in seconds and
+    ; evicted quiet clients.
+    mov eax,[net_ip]
+    test eax,eax
+    jz .refresh
+    cmp eax,[rbx+24]
+    jne .refresh
+    mov edi,[rbx+14]                    ; for us: update or insert
     lea rsi,[rbx+8]
     call net_arp_update
 
-    ; If Request (OPER == 1) and TPA == our IP (and our IP != 0) -> reply!
+    ; If Request (OPER == 1) -> reply
     cmp word [rbx+6],0x0100
-    jne .done
-    mov eax,[net_ip]
-    test eax,eax
-    jz .done
-    cmp eax,[rbx+24]
     jne .done
     lea rdi,[rbx+8]                     ; target_mac = requester SHA
     mov esi,[rbx+14]                    ; target_ip  = requester SPA
     call net_arp_send_reply
+    jmp .done
+.refresh:
+    mov edi,[rbx+14]                    ; not for us: update only
+    lea rsi,[rbx+8]
+    call net_arp_refresh
 .done:
     pop rbx
 .ret:
@@ -656,6 +707,80 @@ net_poll_rx_only:
 .ret:
     ret
 
+%ifdef BOOT_BIOS
+; net_beacon_tick() sends one diagnostic EtherType 0x88B5 broadcast per 1000 ms whatever the link or ARP state (132 byte payload).
+net_beacon_tick:
+    push rbx
+    push r12
+    call net_now_ms
+    mov rcx,rax
+    sub rcx,[net_beacon_ms]
+    cmp rcx,1000
+    jb .out
+    mov [net_beacon_ms],rax
+    lea r12,[net_icmp_buf]
+    mov rax,'BBBBBBBB'
+    mov [r12],rax
+    mov eax,[net_beacon_seq]
+    inc dword [net_beacon_seq]
+    mov [r12+8],eax
+    mov eax,dword [net_rx_pkts]
+    mov [r12+12],eax
+    mov eax,dword [net_tx_pkts]
+    mov [r12+16],eax
+    mov eax,[bcm_tx_prod]
+    mov [r12+20],eax
+    mov eax,[bcm_std_prod]
+    mov [r12+24],eax
+    mov eax,[bcm_ret_cons]
+    mov [r12+28],eax
+    movups xmm0,[bcm_status]            ; first 16 bytes of the status block
+    movups [r12+32],xmm0
+    xor ebx,ebx                         ; driver register bytes, zero for a NIC other than the BCM5761
+    lea rax,[bcm5761_ops]
+    cmp [net_ops],rax
+    jne .rx
+    lea rdi,[r12+48]
+    call bcm5761_dump
+    mov ebx,eax
+.rx:
+    lea rdi,[r12+48+rbx]
+    lea rsi,[net_rx_bufs]
+    movups xmm0,[rsi]                   ; first 32 bytes of RX slot 0
+    movups xmm1,[rsi+16]
+    movups [rdi],xmm0
+    movups [rdi+16],xmm1
+    lea ecx,[ebx+48+32]
+    lea rdi,[k_eth_bcast]
+    mov esi,0x88B5
+    mov rdx,r12
+    call net_eth_send
+.out:
+    pop r12
+    pop rbx
+    ret
+
+; net_link_tick() - polls the PHY at most every 250 ms; the driver retunes the MAC port on link-up, a down-to-up edge announces the address.
+net_link_tick:
+    call net_beacon_tick
+    call net_now_ms
+    mov rcx,rax
+    sub rcx,[net_link_ms]
+    cmp rcx,250
+    jb .ret
+    mov [net_link_ms],rax
+    call net_link_status
+    movzx ecx,byte [net_link_up]
+    mov [net_link_up],al
+    test eax,eax
+    jz .ret
+    test ecx,ecx
+    jnz .ret
+    call net_arp_announce
+.ret:
+    ret
+%endif
+
 ; ----------------------------------------------------------------------------
 ; net_poll() - Full network stack tick (RX drain + TCP timers + HTTP dispatch)
 ; ----------------------------------------------------------------------------
@@ -668,6 +793,9 @@ net_poll:
     push r13
     push r14
     push r15
+%ifdef BOOT_BIOS
+    call net_link_tick
+%endif
     call net_poll_rx_only
     call net_tcp_tick
     cmp byte [net_in_infer],0
@@ -681,6 +809,34 @@ net_poll:
     pop rbp
     pop rbx
 .ret:
+    ret
+
+; net_fmt_hex(rdi=dst, eax=value, ecx=nibbles) -> NUL-terminated uppercase hex at rdi
+net_fmt_hex:
+    push rcx
+    push rdx
+.nib:
+    dec ecx
+    mov edx,ecx
+    shl edx,2
+    push rcx
+    mov ecx,edx
+    mov edx,eax
+    shr edx,cl
+    pop rcx
+    and edx,0xf
+    add dl,'0'
+    cmp dl,'9'
+    jbe .put
+    add dl,7
+.put:
+    mov [rdi],dl
+    inc rdi
+    test ecx,ecx
+    jnz .nib
+    mov byte [rdi],0
+    pop rdx
+    pop rcx
     ret
 
 ; ----------------------------------------------------------------------------
@@ -711,6 +867,23 @@ net_print_status:
     lea rdi,[k_net_down]
 .lk:
     call puts
+    cmp dword [net_link_raw],0
+    je .no_diag
+    say k_net_st_bmsr
+    lea rdi,[net_fmt_buf]
+    mov eax,[net_link_raw+4]
+    mov ecx,4
+    call net_fmt_hex
+    lea rdi,[net_fmt_buf]
+    call puts
+    say k_net_st_macst
+    lea rdi,[net_fmt_buf]
+    mov eax,[net_link_raw+8]
+    mov ecx,8
+    call net_fmt_hex
+    lea rdi,[net_fmt_buf]
+    call puts
+.no_diag:
     call nl
 
     say k_net_st_ip
@@ -736,8 +909,12 @@ net_print_status:
 
     cmp byte [http_token],0
     je .no_token
+%ifdef BIOS_NET_TOKEN
+    say k_net_build_token
+%else
     say k_net_token
     say http_token
+%endif
     jmp .token_end
 .no_token:
     say k_net_no_token
@@ -765,6 +942,8 @@ net_stack_init:
     mov byte [net_up],0
     mov byte [net_dhcp_ok],0
     mov byte [net_in_infer],0
+    mov byte [net_link_up],0
+    mov qword [net_link_ms],0
     mov dword [net_ip],0
     mov dword [net_mask],0
     mov dword [net_gw],0
@@ -800,8 +979,19 @@ net_stack_init:
     mov byte [net_up],1
 
     ; Acquire IP via real DHCPv4 (or fall back cleanly to 192.168.1.250/24)
+%ifdef BIOS_NET_IP
+    mov dword [net_ip],((BIOS_NET_IP & 0xff) << 24) | ((BIOS_NET_IP & 0xff00) << 8) | ((BIOS_NET_IP >> 8) & 0xff00) | ((BIOS_NET_IP >> 24) & 0xff)
+    mov dword [net_mask],0x00FFFFFF    ; 255.255.255.0
+%ifdef BIOS_NET_GW
+    mov dword [net_gw],((BIOS_NET_GW & 0xff) << 24) | ((BIOS_NET_GW & 0xff00) << 8) | ((BIOS_NET_GW >> 8) & 0xff00) | ((BIOS_NET_GW >> 24) & 0xff)
+%else
+    mov dword [net_gw],0
+%endif
+    call net_arp_announce
+%else
     say k_net_dhcp_start
     call net_dhcp_acquire
+%endif
     call net_print_status
     mov eax,1
     pop r12

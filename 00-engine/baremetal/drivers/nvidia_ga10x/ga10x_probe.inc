@@ -101,6 +101,9 @@ gpu_probe:
     show64 k_gpu_bar1,[gpu_bar1]
     show64 k_gpu_bar3,[gpu_bar3]
     call nl
+%ifdef GPU_TARGET_GP10X
+    call driver_init_hw
+%else
 
     ; Core chip ID & VRAM geometry
     show32 k_pmc0,[r14+0x000000]        ; NV_PMC_BOOT_0
@@ -129,6 +132,38 @@ gpu_probe:
     show32 k_pmc_de0,[r14+0x000600]     ; NV_PMC_DEVICE_ENABLE(0)
     show32 k_pmc_de1,[r14+0x000604]     ; NV_PMC_DEVICE_ENABLE(1)
     call nl
+
+%ifdef GPU_TARGET_AD10X
+    ; AD10x boards with an external root of trust (ERoT, e.g. the L40S) keep the
+    ; VBIOS EEPROM, and the PROM window reads zeros, until the driver asks for it.
+    ; NVIDIA's driver does this on every AD102..AD107 before it reads the VBIOS
+    ; (open-gpu-kernel-modules 610.43.02, kbifPreOsGlobalErotGrantRequest_AD102).
+    ; NV_PBUS_SW_GLOBAL_EROT_GRANT = NV_PBUS_SW_SCRATCH(0): VALID (bit 3) = ERoT
+    ; present, REQUEST (bit 4), ALLOW (bit 5) = EEPROM granted. No ERoT, or the
+    ; grant already given: nothing is written. Uses r13/r15 (reloaded below).
+    mov r15d,[r14+0x001400]
+    show32 k_erot,r15d
+    test r15d,1 << 3
+    jz .erot_done
+    test r15d,1 << 5
+    jnz .erot_done
+    or r15d,1 << 4
+    mov [r14+0x001400],r15d
+    mov r13d,10000000                   ; ~10 s of BAR0 reads
+.erot_wait:
+    mov r15d,[r14+0x001400]
+    test r15d,1 << 5
+    jnz .erot_granted
+    pause
+    dec r13d
+    jnz .erot_wait
+    show32 k_erot_timeout,r15d
+    jmp .erot_done
+.erot_granted:
+    show32 k_erot_granted,r15d
+.erot_done:
+    call nl
+%endif
 
     ; Copy 1 MiB VBIOS ROM via 32-bit UC reads from BAR0 + 0x300000 (NV_PROM_DATA)
     lea rsi,[r14+0x300000]
@@ -297,6 +332,7 @@ gpu_probe:
 .next_bit:
     inc r12d
     jmp .scan_bit
+%endif
 .done:
     pop r15
     pop r14

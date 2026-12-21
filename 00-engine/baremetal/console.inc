@@ -1,68 +1,4 @@
-serial_init:
-    ; Probe 16550 UART scratch register (0x3ff) so real motherboards without
-    ; COM1 do not spin on LSR or flood phantom 0xFF RX bytes.
-    mov byte [serial_present],0
-    mov dx,0x3ff
-    mov al,0xa5
-    out dx,al
-    in al,dx
-    cmp al,0xa5
-    jne .no_uart
-    mov al,0x5a
-    out dx,al
-    in al,dx
-    cmp al,0x5a
-    jne .no_uart
-    mov byte [serial_present],1
-    mov dx,0x3f9
-    xor al,al
-    out dx,al
-    mov dx,0x3fb
-    mov al,0x80
-    out dx,al
-    mov dx,0x3f8
-    mov al,1
-    out dx,al
-    inc dx
-    xor al,al
-    out dx,al
-    mov dx,0x3fb
-    mov al,3
-    out dx,al
-    mov dx,0x3fa
-    mov al,0xc7
-    out dx,al
-    mov dx,0x3fc
-    mov al,0x0b
-    out dx,al
-.no_uart:
-    ret
-; Emit preserves all integer registers. The exception path uses UART alone.
-emit_serial_only:
-    cmp byte [serial_present],0
-    je .done
-    push rcx
-    push rdx
-    push rax
-    mov ecx,65536
-    mov dx,0x3fd
-.wait:
-    in al,dx
-    test al,32
-    jnz .send
-    dec ecx
-    jnz .wait
-    jmp .out
-.send:
-    mov rax,[rsp]
-    mov dx,0x3f8
-    out dx,al
-.out:
-    pop rax
-    pop rdx
-    pop rcx
-.done:
-    ret
+%include "serial.inc"
 
 ; Pre-ExitBootServices UEFI ConOut character output (preserves all GPRs).
 emit_efi_conout:
@@ -135,6 +71,7 @@ emit:
 ; Scroll framebuffer region [scroll_top .. height) up by edx pixels, fill bottom with [background]
 ; When [tui_active] != 0, clips strictly to left chat viewport [vp_x0-4 .. vp_x1+8] x [scroll_top .. vp_y1]!
 scroll_up_px:
+    call mouse_hide                     ; or the scroll copies the arrow along; mouse_tick redraws it
     push rbx
 %ifdef QWEN35_ENGINE
     cmp byte [tui_active],0
@@ -655,6 +592,10 @@ read_key_dual:
 .vt_ss3:
     call com1_read_timeout
     jnc .ret_esc
+    cmp al,'H'
+    je .ret_home
+    cmp al,'F'
+    je .ret_end
     cmp al,'P'
     je .ret_f1
     cmp al,'Q'
@@ -673,11 +614,23 @@ read_key_dual:
     je .ret_rt
     cmp al,'D'
     je .ret_lt
+    cmp al,'H'
+    je .ret_home
+    cmp al,'F'
+    je .ret_end
+    cmp al,'5'                          ; \x1b[5~ Page Up
+    je .vt_tilde_pgup
+    cmp al,'6'                          ; \x1b[6~ Page Down
+    je .vt_tilde_pgdn
+    cmp al,'4'                          ; \x1b[4~ End
+    je .vt_tilde_end
     cmp al,'1'
     jne .poll
-    ; \x1b[11~ (F1), \x1b[12~ (F2), \x1b[13~ (F3)
+    ; \x1b[1~ (Home), \x1b[11~ (F1), \x1b[12~ (F2), \x1b[13~ (F3)
     call com1_read_timeout
     jnc .ret_esc
+    cmp al,'~'
+    je .ret_home
     mov bl,al
     call com1_read_timeout              ; consume trailing '~'
     cmp bl,'1'
@@ -758,6 +711,14 @@ read_key_dual:
     je .ret_lt
     cmp al,0x4d
     je .ret_rt
+    cmp al,0x49                         ; Page Up
+    je .ret_pgup
+    cmp al,0x51                         ; Page Down
+    je .ret_pgdn
+    cmp al,0x47                         ; Home
+    je .ret_home
+    cmp al,0x4f                         ; End
+    je .ret_end
     jmp .poll
 .sh_on:
     mov byte [ps2_shift],1
@@ -768,6 +729,9 @@ read_key_dual:
 .chk_usb:
     ; 3. Poll USB xHCI HID Boot Keyboard (real hardware without PS/2 / COM1)
     call xhci_kbd_poll
+    test al,al
+    jnz .done
+    call mouse_tick                     ; moves the cursor; KEY_MOUSE on a button or wheel event
     test al,al
     jnz .done
     jmp .idle
@@ -800,6 +764,24 @@ read_key_dual:
     jmp .done
 .ret_rt:
     mov al,0x84
+    jmp .done
+.vt_tilde_pgup:
+    call com1_read_timeout              ; consume '~'
+.ret_pgup:
+    mov al,0x85
+    jmp .done
+.vt_tilde_pgdn:
+    call com1_read_timeout
+.ret_pgdn:
+    mov al,0x86
+    jmp .done
+.ret_home:
+    mov al,0x87
+    jmp .done
+.vt_tilde_end:
+    call com1_read_timeout
+.ret_end:
+    mov al,0x88
     jmp .done
 .ret_f1:
     mov al,0x91
@@ -990,6 +972,9 @@ report_gop:
     field k_owner,[gop_owner]
     jmp nl
 report_payload:
+%ifdef GPU_TARGET_POLARIS
+    ret                         ; microcode is linked in; no ESP payloads
+%endif
     lea r12,[payloads]
     mov r13d,2
 .loop:
@@ -1037,8 +1022,17 @@ report_pat:
     mov rax,cr3
     call hex
     say k_xcr
+%ifdef GPU_TARGET_POLARIS
+    xor eax,eax
+    mov rdx,cr4
+    bt edx,18                   ; xgetbv #UDs without CR4.OSXSAVE
+    jnc .no_xsave
+%endif
     xor ecx,ecx
     xgetbv
+%ifdef GPU_TARGET_POLARIS
+.no_xsave:
+%endif
     call hex
     mov eax,1
     cpuid
@@ -1144,9 +1138,11 @@ guest_test:
     call hex
     call nl
     int3
+%ifndef GPU_TARGET_POLARIS
     call firmware_radix_test
     test eax,eax
     jz .bad
+%endif
     call shared_selftest
     test eax,eax
     jnz .bad
@@ -1175,6 +1171,7 @@ shell:
     call xhci_kbd_poll
     test al,al
     jnz .ready
+    call mouse_tick                     ; cursor only: the shell has no use for clicks
     push r12
     call net_now_ms
     mov r12,rax

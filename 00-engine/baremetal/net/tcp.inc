@@ -1,5 +1,5 @@
 ; ============================================================================
-; net/tcp.inc - Pure x86-64 NASM Bare-Metal TCPv4 Server (Port 8080)
+; net/tcp.inc - Pure x86-64 NASM Bare-Metal TCPv4 Server (Port TCP_LISTEN_PORT)
 ;
 ; 8 concurrent connection slots, 24 KiB per-slot RX reassembly buffer,
 ; 16 KiB per-slot sliding-window TX retransmit buffer (no Delayed-ACK stalls!),
@@ -65,7 +65,7 @@ tcp_send_raw:
     ja .fail
 
     lea rbx,[net_tcp_seg_buf]
-    ; Src port = 8080 (BE)
+    ; Src port = TCP_LISTEN_PORT (BE)
     mov eax,TCP_LISTEN_PORT
     rol ax,8
     mov [rbx+0],ax
@@ -370,7 +370,7 @@ tcp_retransmit_head:
 
 ; ----------------------------------------------------------------------------
 ; net_tcp_rx(edi=src_ip_nbo, rsi=tcp_pkt, edx=len)
-; Handles SYN, ACK, PSH, FIN, RST for TCP port 8080.
+; Handles SYN, ACK, PSH, FIN, RST for TCP_LISTEN_PORT.
 ; ----------------------------------------------------------------------------
 net_tcp_rx:
     cmp edx,20
@@ -398,7 +398,7 @@ net_tcp_rx:
     mov r12,rsi                         ; tcp_pkt
     mov r13d,edx                        ; total tcp_len
 
-    ; Only accept dst_port == 8080
+    ; Only accept dst_port == TCP_LISTEN_PORT
     movzx eax,word [r12+2]
     rol ax,8
     cmp eax,TCP_LISTEN_PORT
@@ -565,9 +565,20 @@ net_tcp_rx:
     jmp .chk_rx_data
 
 .chk_ack_data:
+    ; RFC 793 (SEGMENT ARRIVES, ESTABLISHED and later): an ACK for data not
+    ; yet sent (ack > snd_nxt) is answered with an ACK and the segment is
+    ; dropped. Taking it would free unacked bytes the peer never received.
+    ; Sequence numbers wrap: test the sign of the 32-bit delta, not the
+    ; flags of the subtraction (jg/jle would compare signed operands).
+    mov eax,[rsp+12]
+    sub eax,[rbx+TCB_SND_NXT]
+    test eax,eax
+    jg .send_dup_ack
+
     ; --- 2. Advance snd_una & slide TX retransmit window ---
     mov eax,[rsp+12]                    ; incoming ack
     sub eax,[rbx+TCB_SND_UNA]           ; acked_bytes (signed 32-bit delta)
+    test eax,eax
     jle .chk_fin_ack
 
     mov ecx,[rbx+TCB_TX_UNACKED]
@@ -624,6 +635,7 @@ net_tcp_rx:
     mov eax,[rsp+8]                     ; incoming seq
     sub eax,[rbx+TCB_RCV_NXT]           ; delta = seq - rcv_nxt
     jz .in_order
+    test eax,eax
     jg .send_dup_ack                    ; future out-of-order segment -> dup ACK
     ; Overlapping retransmit (seq < rcv_nxt): skip already-received prefix
     neg eax                             ; overlap bytes
