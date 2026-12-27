@@ -87,8 +87,6 @@ At the initial prompt and after `/display` and `/context`, the dashboard showed 
 - [ ] 10.5 Codex completes a prompt through /v1/responses
 - [x] 10.6 Claude Code completes a prompt through /v1/messages
 
-The diagnostic beacon is excluded from the T5500 profile. For a diagnostic assembly with `BIOS_NET_BEACON` and a live link, capture is available with `sudo tcpdump -i IF -e -XX 'ether proto 0x88b5'`
-
 ## 11. Wi-Fi
 
 - [ ] 11.1 Chat completion verified through a client-mode Ethernet bridge on the BCM5761 port
@@ -125,4 +123,6 @@ The diagnostic beacon is excluded from the T5500 profile. For a diagnostic assem
 - [x] 13.15 Verify scheduling and NUMA selection timings and short chat throughput on the T5500
 - [x] 13.16 Verify independent scheduling choices for both memory layouts, first token timing and PCIe capability traversal in native fixtures
 - [x] 13.17 Verify negotiated PCIe link and framebuffer register values on hardware
-- [ ] 13.18 Verify paired prefill selection, first token latency and sustained NUMA decode throughput on hardware
+- [x] 13.18 Verify paired prefill selection, first token latency and sustained NUMA decode throughput on hardware
+
+Capture on the T5500 with 4B Q4_0 (36 layers, TUNED): boot log reached READY with every SM61 check passing and model CRC32 PASS. `/cpu` reported 24 of 24 cores started in xAPIC mode. `/gpu` reported GPU 1706 ms, CPU 67 ms, SSE2 Q8 111 ms, SSSE3 Q8 110 ms, static schedule with NUMA copy, prefill serial 129 ms against pair 86 ms (pair selected), PCIe Gen1 x16, SSSE3 Q8 selected by benchmark. A 204 token reply completed at READY with 12.4 tok/s, context 223 of 8192, Projections `SSSE3 CPU` and GPU launches 0. After `/reset`, `/context` reported Prompt 0 Generated 0 Total 0 / 8192. A 300 word essay prompt then streamed through REPLYING at 11.5 tok/s (337 tokens generated at the capture) and completed at READY with 371 generated, context 393 of 8192, readable paragraphs, GPU launches 0 and Projections `SSSE3 CPU`. `/cpu` afterwards reported 24 of 24 cores, xAPIC, Domain 1 3520 MiB and 21056 MiB, Domain 0 12288 MiB. `/context` after the reply reported Prompt 22 Generated 371 Total 393 / 8192 and First token 954 ms.

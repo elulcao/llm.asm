@@ -690,19 +690,6 @@ gp10x_sec2_reset:
     GP10X_WAIT GP10X_FLCN_SEC2+GP10X_FLCN_DMACTL,6,0
     ret
 
-gp10x_sec2_probe:
-    mov dword [r15+0x608],4
-    or dword [r15+0x624],0x80
-    mov dword [r15+GP10X_FLCN_DMACTL],0
-    mov dword [r15+0x110],0x1050
-    mov dword [r15+0x128],0
-    mov dword [r15+0x114],0
-    mov dword [r15+0x11c],0
-    mov dword [r15+0x118],0x2600
-    GP10X_WAIT GP10X_FLCN_SEC2+0x118,2,2
-    mov eax,[r15+0x118]
-    ret
-
 gp10x_acr_boot:
     push rbx
     push r12

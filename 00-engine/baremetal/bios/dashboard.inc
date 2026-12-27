@@ -4,6 +4,8 @@
 %undef BIOS_FB_ONLY
 font:
 %include "font8x8.inc"
+font16:
+%include "font8x16.inc"
 
 %define BG 0x080e19
 %define PANEL 0x111e30
@@ -893,7 +895,7 @@ ui_draw:
     je vga_cell
     cmp byte [ui_live],0
     je .small
-    ; Eight bitmap rows are doubled vertically in each 10 by 18 chat cell.
+    ; Sixteen bitmap rows fill each 10 by 18 chat cell, the glyph is 8 pixels wide.
     imul eax,18
     add eax,66
     mov r8d,[stride]
@@ -904,22 +906,26 @@ ui_draw:
     lea rdi,[rdi+rax*4]
     mov eax,r9d
     sub eax,32
-    lea rsi,[font]
-    lea rsi,[rsi+rax*8]
-    mov edx,8
+    cmp eax,94
+    jbe .glyph
+    mov eax,98
+.glyph:
+    lea rsi,[font16]
+    shl eax,4
+    add rsi,rax
+    mov edx,16
 .row:
     lodsb
     mov r9d,8
 .pixel:
     mov r11d,CHAT
-    shr al,1
+    shl al,1
     cmovc r11d,ecx
     mov [rdi],r11d
-    mov [rdi+r8*4],r11d
     add rdi,4
     dec r9d
     jnz .pixel
-    lea rdi,[rdi+r8*8-32]
+    lea rdi,[rdi+r8*4-32]
     dec edx
     jnz .row
     ret

@@ -774,49 +774,6 @@ bcm5761_link_status:
     xor eax,eax
     ret
 
-%ifdef BIOS_NET_BEACON
-; A 52 byte register snapshot is written at RDI.
-bcm5761_dump:
-    push rbx
-    push r12
-    mov r12,rdi
-    mov rbx,[net_mmio]
-    mov eax,[rbx+0x400]                 ; MAC_MODE
-    mov [r12+0],eax
-    mov eax,[rbx+0x404]                 ; MAC_STATUS
-    mov [r12+4],eax
-    mov eax,[rbx+0x6800]                ; GRC_MODE
-    mov [r12+8],eax
-    mov eax,[rbx+0x4804]                ; RDMAC_STATUS
-    mov [r12+12],eax
-    mov eax,[rbx+0x4c04]                ; WDMAC_STATUS
-    mov [r12+16],eax
-    mov eax,[rbx+0x3c04]                ; HOSTCC_STATUS
-    mov [r12+20],eax
-    mov eax,[rbx+0x3c48]                ; FLOW_ATTN
-    mov [r12+24],eax
-    mov eax,[rbx+0x4400]                ; BUFMGR_MODE
-    mov [r12+28],eax
-    mov eax,[rbx+0x800]                 ; MAC TX octets
-    mov [r12+32],eax
-    mov eax,[rbx+0x880]                 ; MAC RX octets
-    mov [r12+36],eax
-    mov rax,[net_pci_record]
-    mov edi,[rax]
-    mov esi,4
-    call pci_read32                     ; PCI command and status dword
-    mov [r12+40],eax
-    mov eax,[net_link_raw+4]            ; BMSR as last sampled by bcm5761_link_status
-    mov [r12+44],eax
-    mov edi,0x19
-    call bcm5761_mdio_rd                ; PHY auxiliary status
-    mov [r12+48],eax
-    mov eax,52
-    pop r12
-    pop rbx
-    ret
-
-%endif
 align 4, db 0
 bcm5761_ops:
     dd bcm5761_init - bcm5761_ops, bcm5761_rx_poll - bcm5761_ops

@@ -22,7 +22,6 @@ net_mac:            resb 8
 net_ip:             resd 1
 net_mask:           resd 1
 net_gw:             resd 1
-net_pm_last:        resd 1
 net_link_raw:       resd 3              ; valid flag, raw BMSR, raw MAC_STATUS (driver diagnostics)
 net_ip_id:          resw 1
 resw 1
@@ -31,18 +30,10 @@ dhcp_offered_ip:    resd 1
 dhcp_server_ip:     resd 1
 dhcp_offered_mask:  resd 1
 dhcp_offered_gw:    resd 1
-resd 1
 net_pm_ticks:       resq 1
 net_tsc_base:       resq 1
 net_tsc_per_ms:     resq 1
 net_link_ms:        resq 1              ; net_now_ms of the last link poll
-%ifdef BIOS_NET_BEACON
-net_beacon_ms:      resq 1              ; net_now_ms of the last diagnostic beacon
-net_beacon_seq:     resd 1
-resd 1
-%endif
-hud_idle_skip:      resd 1
-resd 1
 net_rx_pkts:        resq 1
 net_tx_pkts:        resq 1
 http_req_count:     resq 1

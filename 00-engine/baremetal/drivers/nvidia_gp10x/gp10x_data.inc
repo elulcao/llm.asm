@@ -3,8 +3,6 @@ k_gp10x_sub: db `sub=`,0
 k_gp10x_wpr_start: db ` wpr_start=`,0
 k_gp10x_tp: db ` tp=`,0
 k_gp10x_pre: db ` pre=`,0
-k_gp10x_im: db ` fb=`,0
-k_gp10x_dm: db ` dm=`,0
 %macro GP10X_DG 2
     dd %2
     db %1,0

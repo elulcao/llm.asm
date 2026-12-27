@@ -9,7 +9,6 @@
 %define GP10X_BAR2_BLOCK        0x001714
 %define GP10X_PRAMIN_DATA       0x700000
 %define GP10X_FB_VIDMEM         0x100ce0
-%define GP10X_FB_WPR            0x100cd4
 %define GP10X_MMU_CTRL          0x100c80
 %define GP10X_MMU_PDB           0x100cb8
 %define GP10X_MMU_PDB_HI        0x100cec
@@ -50,11 +49,8 @@
 %define GP10X_FLCN_DMEMD        0x1c4
 %define GP10X_FLCN_EMEMC        0xac0
 %define GP10X_FLCN_ITFEN        0x048
-%define GP10X_FLCN_FBIF_INST    0x054
-%define GP10X_FLCN_FBIF_CTL     0x090
 %define GP10X_FLCN_FBIF_TCFG    0x604
 %define GP10X_FLCN_SEC2_CQ_HEAD 0xa00
-%define GP10X_FLCN_SEC2_CQ_TAIL 0xa04
 %define GP10X_FLCN_SEC2_MQ_HEAD 0xa30
 %define GP10X_FLCN_SEC2_MQ_TAIL 0xa34
 %define GP10X_GR_BUSY           0x40060c
@@ -65,13 +61,11 @@
 %define GP10X_USERD_GPPUT       0x8c
 %define GP10X_THERM_TSENSOR     0x020460
 %define GP10X_WAIT_TSC          3000000000
-%define GP10X_VRAM_SPAN_MAX     0x600000000
 %define GP10X_VRAM_VA           0x8000000000
 %define GP10X_VR_CTRL_BASE      0x2000000
 %define GP10X_VR_USER_BASE      0x4000000
 %define GP10X_HOST_ARENA_BYTES  0x100000
 %define GP10X_PTE_VALID         1
-%define GP10X_APER_VRAM         0
 %define GP10X_APER_SYS_COH      2
 %define GP10X_PTE_VOL           8
 %define GP10X_PDE_VRAM          2
@@ -84,9 +78,7 @@
 %define GP10X_SEC2_EMEM_ADDR    0x01000000
 %define GP10X_LSF_FLAGS_SEC2    0
 %define GP10X_ACR_WPR_ALIGN     0x40000
-%define GP10X_DMAIDX_VIRT       1
 %define GP10X_CHID              0
-%define GP10X_GPFIFO_ENTRIES    512
 %define GP10X_WPR_STAGE_OFF     0x1000
 %define GP10X_WPR_HALF          0x40000
 %define GP10X_WPR_MIN           0x18000000
@@ -124,7 +116,6 @@
 %define GP10X_GR_BUNDLE_TOKEN   0x900
 %define GP10X_GR_PAGEPOOL_SIZE  0x20000
 %define GP10X_GR_ATTRIB_NR      0x320
-%define GP10X_GR_ATTRIB_NR_MAX  0x4b0
 %define GP10X_GR_ALPHA_NR       0x800
 %define GP10X_GR_ALPHA_NR_MAX   0xc00
 %define GP10X_GR_GFXP_NR        0xba8

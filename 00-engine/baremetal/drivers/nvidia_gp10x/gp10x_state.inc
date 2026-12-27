@@ -30,11 +30,9 @@ gp10x_gr_tl_frac:   resd 8
 gp10x_gr_tl_run:    resd 8
 gp10x_gr_dist:      resd 16
 gp10x_gr_gpcs:      resd 16
-gp10x_gr_pp:        resq 3
 gp10x_gr_ctx_base:  resq 1
 gp10x_gr_idle_to:   resd 1
 gp10x_wpr:          resq 1
-gp10x_wpr_size:     resq 1
 gp10x_hs_img:       resq 1
 gp10x_acr_desc:     resb 0x280
 gp10x_ls_in:        resq 9

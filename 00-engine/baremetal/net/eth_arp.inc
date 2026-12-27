@@ -708,69 +708,8 @@ net_poll_rx_only:
     ret
 
 %ifdef BOOT_BIOS
-%ifdef BIOS_NET_BEACON
-; Diagnostic snapshots are restricted to explicit beacon builds with a live link.
-net_beacon_tick:
-    push rbx
-    push r12
-    call net_now_ms
-    mov rcx,rax
-    sub rcx,[net_beacon_ms]
-    cmp rcx,1000
-    jb .out
-    mov [net_beacon_ms],rax
-    lea r12,[net_icmp_buf]
-    mov rax,'BBBBBBBB'
-    mov [r12],rax
-    mov eax,[net_beacon_seq]
-    inc dword [net_beacon_seq]
-    mov [r12+8],eax
-    mov eax,dword [net_rx_pkts]
-    mov [r12+12],eax
-    mov eax,dword [net_tx_pkts]
-    mov [r12+16],eax
-    mov eax,[bcm_tx_prod]
-    mov [r12+20],eax
-    mov eax,[bcm_std_prod]
-    mov [r12+24],eax
-    mov eax,[bcm_ret_cons]
-    mov [r12+28],eax
-    movups xmm0,[bcm_status]            ; first 16 bytes of the status block
-    movups [r12+32],xmm0
-    xor ebx,ebx                         ; driver register bytes, zero for a NIC other than the BCM5761
-    lea rax,[bcm5761_ops]
-    cmp [net_ops],rax
-    jne .rx
-    lea rdi,[r12+48]
-    call bcm5761_dump
-    mov ebx,eax
-.rx:
-    lea rdi,[r12+48+rbx]
-    lea rsi,[net_rx_bufs]
-    movups xmm0,[rsi]                   ; first 32 bytes of RX slot 0
-    movups xmm1,[rsi+16]
-    movups [rdi],xmm0
-    movups [rdi+16],xmm1
-    lea ecx,[ebx+48+32]
-    lea rdi,[k_eth_bcast]
-    mov esi,0x88B5
-    mov rdx,r12
-    call net_eth_send
-.out:
-    pop r12
-    pop rbx
-    ret
-
-%endif
-
 ; net_link_tick() - polls the PHY at most every 250 ms; the driver retunes the MAC port on link-up, a down-to-up edge announces the address.
 net_link_tick:
-%ifdef BIOS_NET_BEACON
-    cmp byte [net_link_up],0
-    je .sample
-    call net_beacon_tick
-.sample:
-%endif
     call net_now_ms
     mov rcx,rax
     sub rcx,[net_link_ms]

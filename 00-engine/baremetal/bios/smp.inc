@@ -1,7 +1,6 @@
 ; ACPI topology inventory for /cpu and AP startup: MADT processors, local APIC mode and SRAT memory ranges.
 %define SMP_SRAT_MAX 16
 %define SMP_SEAL 0x10000
-%define SMP_ST_IDLE 0
 %define SMP_ST_OK 1
 %define SMP_ST_SINGLE 2
 %define SMP_ST_NO_APIC 3
