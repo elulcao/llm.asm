@@ -116,6 +116,43 @@ _start:
     cmp dword [TCB+TCB_SND_UNA],0x80000010
     require je
 
+    ; The clock is held at zero so a queued request spans the idle deadline.
+    mov qword [net_tsc_per_ms],-1
+    mov dword [TCB+TCB_TX_UNACKED],0
+    mov dword [TCB+TCB_RX_LEN],4096
+    mov dword [TCB+TCB_LAST_MS],-30000
+    mov byte [net_in_infer],1
+    call net_poll
+    cmp byte [TCB+TCB_STATE],TCP_ESTABLISHED
+    require je
+    cmp dword [dispatch_seen],0
+    require je
+    mov byte [net_in_infer],0
+    call net_poll
+    cmp dword [dispatch_seen],1
+    require je
+    cmp dword [TCB+TCB_RX_LEN],4096
+    require je
+    mov dword [TCB+TCB_LAST_MS],-30000
+    call net_tcp_tick
+    cmp byte [TCB+TCB_STATE],TCP_CLOSED
+    require je
+
+    ; The idle deadline is retained for dispatched requests and empty connections.
+    mov byte [net_in_infer],1
+    mov byte [TCB+TCB_STATE],TCP_ESTABLISHED
+    mov byte [TCB+TCB_FLAGS],TCB_F_HTTP_DONE
+    mov dword [TCB+TCB_RX_LEN],4096
+    mov dword [TCB+TCB_LAST_MS],-30000
+    call net_tcp_tick
+    cmp byte [TCB+TCB_STATE],TCP_CLOSED
+    require je
+    mov byte [TCB+TCB_STATE],TCP_ESTABLISHED
+    mov dword [TCB+TCB_LAST_MS],-10000
+    call net_tcp_tick
+    cmp byte [TCB+TCB_STATE],TCP_CLOSED
+    require je
+
     xor edi,edi
     mov eax,60
     syscall
@@ -146,8 +183,11 @@ net_tx_send:
     inc dword [tx_seen]
     mov eax,1
     ret
-net_udp_rx:
 http_try_handle:
+    inc dword [dispatch_seen]
+    xor eax,eax
+    ret
+net_udp_rx:
 http_init_token:
 net_dhcp_acquire:
 net_init:
@@ -178,4 +218,5 @@ section .bss
 alignb 8
 %include "net/net_state.inc"
 tx_seen:    resd 1
+dispatch_seen: resd 1
 timer_port: resw 1

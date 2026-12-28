@@ -965,9 +965,16 @@ net_tcp_tick:
     jae .evict
     jmp .nxt
 .chk_idle:
-    ; Evict empty idle ESTABLISHED sockets (browser speculative preconnects) after 10s
     cmp dword [rbx+TCB_RX_LEN],0
-    jne .chk_idle30
+    je .chk_empty
+    ; Buffered requests are kept until HTTP dispatch can resume after inference.
+    cmp byte [net_in_infer],0
+    je .chk_idle30
+    test byte [rbx+TCB_FLAGS],TCB_F_HTTP_DONE
+    jnz .chk_idle30
+    mov [rbx+TCB_LAST_MS],r12d
+    jmp .nxt
+.chk_empty:
     cmp dword [rbx+TCB_TX_UNACKED],0
     jne .chk_idle30
     cmp ecx,10000                       ; 10s empty preconnect eviction
